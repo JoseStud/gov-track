@@ -6,13 +6,14 @@ import html
 import ipaddress
 import os
 import re
+import sys
 import tempfile
-from functools import lru_cache
+from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import httpx
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, HttpUrl
 from pypdf import PdfReader
 
@@ -36,12 +37,72 @@ class PdfResponse(BaseModel):
 class TranscriptRequest(BaseModel):
     url: HttpUrl
     language: str = Field(default="es", pattern=r"^[a-zA-Z-]{2,12}$")
+    # Mirrors force_ocr on /pdf-text. Auto-captions on chamber audio are where quality
+    # varies most -- crosstalk, poor microphones, proper nouns -- and every transcript
+    # in the archive is machine-generated, so there has to be a way to redo one.
+    force_whisper: bool = False
 
 
 class TranscriptResponse(BaseModel):
     text: str
     source: str
     language: str
+
+
+# OCR and transcription are CPU-bound and unbounded in duration: one Whisper run was
+# measured at ~389% CPU and 1.36 GiB. Without a ceiling, concurrent requests queue up
+# inside one container and degrade every caller at once. Refuse instead of queueing.
+_JOB_LIMIT = int(os.getenv("EXTRACTOR_MAX_CONCURRENT_JOBS", "2"))
+_jobs_lock = asyncio.Lock()
+_jobs_active = 0
+
+
+@asynccontextmanager
+async def _job_slot(label: str):
+    global _jobs_active
+    async with _jobs_lock:
+        if _jobs_active >= _JOB_LIMIT:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Extractor is saturated ({_jobs_active}/{_JOB_LIMIT} {label} jobs)",
+                headers={"Retry-After": "60"},
+            )
+        _jobs_active += 1
+    try:
+        yield
+    finally:
+        async with _jobs_lock:
+            _jobs_active -= 1
+
+
+async def _guarded(request: Request, coro, poll: float = 2.0):
+    """Run `coro`, cancelling it if the client goes away.
+
+    Uvicorn does not cancel the handler task on client disconnect: the request runs to
+    completion regardless of whether anyone is still listening. Measured on this image,
+    an aborted transcription kept a subprocess at ~390% CPU for 101 seconds after the
+    caller had gone, and the only reason it stopped was that it finished.
+
+    Polling `request.is_disconnected()` is what turns a disconnect into a real
+    cancellation, which `_run` then turns into `process.kill()`.
+    """
+    task = asyncio.ensure_future(coro)
+
+    async def watch() -> None:
+        try:
+            while not task.done():
+                if await request.is_disconnected():
+                    task.cancel()
+                    return
+                await asyncio.sleep(poll)
+        except asyncio.CancelledError:
+            pass
+
+    watcher = asyncio.ensure_future(watch())
+    try:
+        return await task
+    finally:
+        watcher.cancel()
 
 
 def _allowed_hosts() -> tuple[str, ...]:
@@ -89,7 +150,16 @@ async def _download(url: str, destination: Path) -> int:
                     current_url = urljoin(current_url, location)
                     continue
 
-                response.raise_for_status()
+                if response.status_code >= 400:
+                    # Distinguish permanent from transient. Unhandled, httpx's
+                    # HTTPStatusError escaped as a 500, so a document that will never
+                    # exist looked like a server fault and was retried like one.
+                    await response.aread()
+                    status = 422 if response.status_code < 500 else 502
+                    raise HTTPException(
+                        status_code=status,
+                        detail=f"Source returned {response.status_code} for {current_url}",
+                    )
                 declared = int(response.headers.get("content-length", "0") or 0)
                 if declared > max_bytes:
                     raise HTTPException(status_code=413, detail="Remote file is too large")
@@ -124,6 +194,13 @@ async def _run(*args: str, timeout: int = 900) -> tuple[str, str]:
         process.kill()
         await process.communicate()
         raise HTTPException(status_code=504, detail=f"Timed out running {args[0]}")
+    except asyncio.CancelledError:
+        # The client disconnected. Without this the child outlives the request and keeps
+        # burning CPU unattended -- the same orphan that `asyncio.to_thread` produced,
+        # reached through a different door.
+        process.kill()
+        await process.communicate()
+        raise
     if process.returncode != 0:
         message = stderr.decode("utf-8", errors="replace")[-2000:]
         raise HTTPException(status_code=422, detail=f"{args[0]} failed: {message}")
@@ -163,34 +240,28 @@ def parse_vtt(raw: str) -> str:
     return "\n".join(lines)
 
 
-@lru_cache(maxsize=1)
-def _whisper_model():
-    from faster_whisper import WhisperModel
-
-    model_name = os.getenv("WHISPER_MODEL", "small")
-    return WhisperModel(model_name, device="cpu", compute_type="int8")
-
-
 async def _transcribe_audio(path: Path, language: str) -> str:
-    def run_model() -> str:
-        segments, _ = _whisper_model().transcribe(
-            str(path),
-            language=language.split("-")[0],
-            vad_filter=True,
-            beam_size=5,
-        )
-        return "\n".join(segment.text.strip() for segment in segments if segment.text.strip())
-
-    return await asyncio.to_thread(run_model)
+    # Child process, not a thread: see app/whisper_worker.py. `_run` kills it on
+    # timeout, which `asyncio.to_thread` could not do.
+    stdout, _ = await _run(
+        sys.executable,
+        "-m",
+        "app.whisper_worker",
+        str(path),
+        "--language",
+        language,
+        timeout=int(os.getenv("WHISPER_TIMEOUT_SECONDS", "1500")),
+    )
+    return stdout.strip()
 
 
 @app.get("/health")
-async def health() -> dict[str, str]:
-    return {"status": "ok"}
+async def health() -> dict[str, object]:
+    return {"status": "ok", "jobs_active": _jobs_active, "jobs_limit": _JOB_LIMIT}
 
 
 @app.post("/pdf-text", response_model=PdfResponse, dependencies=[Depends(_require_api_key)])
-async def pdf_text(payload: PdfRequest) -> PdfResponse:
+async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
     url = str(payload.url)
     _validate_url(url)
     threshold = payload.min_text_chars
@@ -212,8 +283,9 @@ async def pdf_text(payload: PdfRequest) -> PdfResponse:
 
         used_ocr = payload.force_ocr or len(text.strip()) < threshold
         if used_ocr:
-            await _ocr(source, output)
-            text, pages = await asyncio.to_thread(_extract_pdf, output)
+            async with _job_slot("ocr"):
+                await _guarded(request, _ocr(source, output))
+                text, pages = await asyncio.to_thread(_extract_pdf, output)
 
         if not text.strip():
             raise HTTPException(status_code=422, detail="PDF produced no text after extraction and OCR")
@@ -228,7 +300,7 @@ async def pdf_text(payload: PdfRequest) -> PdfResponse:
 
 
 @app.post("/transcript", response_model=TranscriptResponse, dependencies=[Depends(_require_api_key)])
-async def transcript(payload: TranscriptRequest) -> TranscriptResponse:
+async def transcript(payload: TranscriptRequest, request: Request) -> TranscriptResponse:
     url = str(payload.url)
     _validate_url(url)
 
@@ -258,11 +330,12 @@ async def transcript(payload: TranscriptRequest) -> TranscriptResponse:
             url,
             timeout=180,
         )
-        caption_files = sorted(directory.glob("*.vtt"))
-        for caption in caption_files:
-            text = parse_vtt(caption.read_text(encoding="utf-8", errors="replace"))
-            if text.strip():
-                return TranscriptResponse(text=text, source="captions", language=payload.language)
+        if not payload.force_whisper:
+            caption_files = sorted(directory.glob("*.vtt"))
+            for caption in caption_files:
+                text = parse_vtt(caption.read_text(encoding="utf-8", errors="replace"))
+                if text.strip():
+                    return TranscriptResponse(text=text, source="captions", language=payload.language)
 
         await _run(
             *common,
@@ -279,7 +352,8 @@ async def transcript(payload: TranscriptRequest) -> TranscriptResponse:
         audio_files = sorted(directory.glob("*.wav"))
         if not audio_files:
             raise HTTPException(status_code=422, detail="yt-dlp produced no audio")
-        text = await _transcribe_audio(audio_files[0], payload.language)
+        async with _job_slot("transcription"):
+            text = await _guarded(request, _transcribe_audio(audio_files[0], payload.language))
         if not text.strip():
             raise HTTPException(status_code=422, detail="Whisper produced no transcript")
         return TranscriptResponse(text=text, source="whisper", language=payload.language)
