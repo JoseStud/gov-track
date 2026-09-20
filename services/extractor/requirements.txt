@@ -5,4 +5,8 @@ pydantic==2.11.4
 pypdf==5.5.0
 yt-dlp==2026.8.19
 faster-whisper==1.1.1
+# faster-whisper imports `requests` without declaring it, and used to get it
+# transitively from huggingface-hub. huggingface_hub 1.x moved to httpx, so the
+# import now fails at runtime and every Whisper fallback 500s. Pin it directly.
+requests==2.32.3
 pytest==8.3.5
