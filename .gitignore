@@ -12,3 +12,6 @@ __pycache__/
 .venv/
 postgres-data/
 .superdesign/tmp/
+
+# debug dumps from workflow-editing tooling
+*.broken
