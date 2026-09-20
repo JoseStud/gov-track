@@ -17,7 +17,7 @@
       "position": [-760, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at ASC NULLS LAST, created_at ASC\n  FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
+        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST, created_at DESC\n  FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
         "options": {}
       }
     },
@@ -47,7 +47,7 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const crypto = require('crypto');\nconst claims = $('Reclamar documento').all();\nconst input = $input.all();\nconst out = [];\nfor (let index = 0; index < input.length; index++) {\n  const item = input[index];\n  const buffer = await this.helpers.getBinaryDataBuffer(index, 'data');\n  out.push({\n    json: { ...claims[index].json, ...item.json, sha256: crypto.createHash('sha256').update(buffer).digest('hex') },\n    binary: item.binary,\n    pairedItem: { item: index },\n  });\n}\nreturn out;"
+        "jsCode": "const crypto = require('crypto');\nconst input = $input.all();\nconst out = [];\nfor (let index = 0; index < input.length; index++) {\n  const item = input[index];\n  // itemMatching(), not claims[index]: Descargar PDF has an error output, so its\n  // success branch can carry fewer items than the claim produced, and positional\n  // matching would then attribute one document's hash and title to a different row.\n  const claim = $('Reclamar documento').itemMatching(index);\n  const buffer = await this.helpers.getBinaryDataBuffer(index, 'data');\n  out.push({\n    json: { ...claim.json, ...item.json, sha256: crypto.createHash('sha256').update(buffer).digest('hex') },\n    binary: item.binary,\n    pairedItem: { item: index },\n  });\n}\nreturn out;"
       }
     },
     {

@@ -17,7 +17,7 @@
       "position": [-470, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'summarized' AND coalesce((metadata->>'bill_events_processed')::boolean, false) = false\n    AND attempts < 3\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at ASC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-bills', attempts = d.attempts + 1 FROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.body_id, d.title, d.raw_text, d.doc_type, d.published_at, d.attempts;",
+        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'summarized' AND coalesce((metadata->>'bill_events_processed')::boolean, false) = false\n    AND attempts < 3\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-bills', attempts = d.attempts + 1 FROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.body_id, d.title, d.raw_text, d.doc_type, d.published_at, d.attempts;",
         "options": {}
       }
     },
