@@ -1,0 +1,271 @@
+{
+  "name": "Congreso Watch · Resumir documentos y videos",
+  "nodes": [
+    {
+      "id": "summary-trigger",
+      "name": "Cada 5 minutos",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-980, 0],
+      "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 5 }] } }
+    },
+    {
+      "id": "claim-doc",
+      "name": "Reclamar documento extraído",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-760, -120],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH candidate AS (\n  SELECT d.id FROM documents d\n  WHERE d.status = 'extracted' AND d.doc_type <> 'irrelevant'\n    AND d.raw_text IS NOT NULL\n    AND d.attempts < 3\n    AND (d.locked_at IS NULL OR d.locked_at < now() - interval '30 minutes')\n    AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.subject_type = 'document' AND s.subject_id = d.id AND s.model = $1 AND s.input_sha256 = d.sha256)\n  ORDER BY d.published_at ASC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-summarize', attempts = d.attempts + 1 FROM candidate c WHERE d.id = c.id\nRETURNING d.id AS subject_id, 'document'::text AS subject_type, d.sha256 AS input_sha256, d.title, d.raw_text AS content, d.published_at, d.attempts;",
+        "options": { "queryReplacement": "={{ [$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'] }}" }
+      }
+    },
+    {
+      "id": "claim-video",
+      "name": "Reclamar video transcrito",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-760, 120],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH candidate AS (\n  SELECT v.id FROM videos v\n  WHERE v.status = 'extracted' AND v.transcript IS NOT NULL\n    AND v.attempts < 3\n    AND (v.locked_at IS NULL OR v.locked_at < now() - interval '30 minutes')\n    AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.subject_type = 'video' AND s.subject_id = v.id AND s.model = $1 AND s.input_sha256 = encode(digest(v.transcript, 'sha256'), 'hex'))\n  ORDER BY v.published_at ASC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE videos v SET locked_at = now(), locked_by = 'wf-summarize', attempts = v.attempts + 1 FROM candidate c WHERE v.id = c.id\nRETURNING v.id AS subject_id, 'video'::text AS subject_type, encode(digest(v.transcript, 'sha256'), 'hex') AS input_sha256, v.title, v.transcript AS content, v.published_at, v.attempts;",
+        "options": { "queryReplacement": "={{ [$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'] }}" }
+      }
+    },
+    {
+      "id": "load-chunks",
+      "name": "Cargar fragmentos previos",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -780,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT $1::text AS subject_type, $2::uuid AS subject_id, $3::text AS input_sha256,\n       $4::text AS model, $5::text AS title, $6::text AS content,\n       coalesce((SELECT jsonb_agg(chunk_index) FROM summary_chunks\n                 WHERE subject_type = $1 AND subject_id = $2::uuid\n                   AND input_sha256 = $3 AND model = $4), '[]'::jsonb) AS done_chunks;",
+        "options": {
+          "queryReplacement": "={{ [$json.subject_type, $json.subject_id, $json.input_sha256, $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5', $json.title, $json.content] }}"
+        }
+      }
+    },
+    {
+      "id": "chunk-content",
+      "name": "Crear fragmentos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-500, 0],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const size = 12000;\nconst overlap = 600;\nconst output = [];\nfor (let index = 0; index < $input.all().length; index++) {\n  const item = $input.all()[index];\n  const text = String(item.json.content || '').trim();\n  if (!text) continue;\n  const done = new Set((item.json.done_chunks || []).map(Number));\n  const chunks = [];\n  for (let start = 0; start < text.length && chunks.length < 16; start += size - overlap) chunks.push(text.slice(start, start + size));\n  const base = { ...item.json, content: undefined, done_chunks: undefined, chunk_total: chunks.length };\n  const pending = chunks\n    .map((chunk, i) => ({ chunk, chunk_index: i + 1 }))\n    .filter(entry => !done.has(entry.chunk_index));\n  if (pending.length === 0) {\n    // Every chunk is already checkpointed: this is a retry that died at the reduce\n    // step. Skip the map stage entirely rather than paying for it again.\n    output.push({ json: { ...base, skip_map: true }, pairedItem: { item: index } });\n    continue;\n  }\n  for (const entry of pending) output.push({ json: { ...base, ...entry }, pairedItem: { item: index } });\n}\nreturn output;"
+      }
+    },
+    {
+      "id": "chunk-pending",
+      "name": "¿Fragmento pendiente?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        -380,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ $json.skip_map !== true }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      }
+    },
+    {
+      "id": "summarize-chunk",
+      "name": "Resumir fragmento",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-250, 0],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+          { "name": "anthropic-version", "value": "2023-06-01" },
+          { "name": "content-type", "value": "application/json" }
+        ] },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5', max_tokens: 1400, temperature: 0, system: 'Eres analista legislativo colombiano. Resume únicamente lo afirmado en la fuente. No inventes votaciones, fechas, autores ni decisiones. Devuelve JSON válido sin markdown.', messages: [{ role: 'user', content: `Documento: ${$json.title}\\nFragmento ${$json.chunk_index}/${$json.chunk_total}.\\nDevuelve {\\\"tl_dr\\\":string,\\\"temas\\\":string[],\\\"decisiones\\\":string[],\\\"votaciones\\\":string[],\\\"proyectos_mencionados\\\":string[],\\\"citaciones\\\":string[],\\\"personas\\\":string[]}. Usa arreglos vacíos si no hay evidencia.\\n\\n${$json.chunk}` }] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "parse-partial",
+      "name": "Validar resumen parcial",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const base = $('Crear fragmentos').item.json;\nconst stop = $json.stop_reason;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nif (stop === 'max_tokens') {\n  // Distinct from a parse failure: the model did not produce bad JSON, it ran out of\n  // budget mid-object. Retrying identically cannot help; max_tokens or the chunk size\n  // has to change.\n  throw new Error(`Fragmento ${base.chunk_index}/${base.chunk_total} truncado en max_tokens tras ${raw.length} caracteres`);\n}\nlet partial;\ntry { partial = JSON.parse(raw); } catch {\n  // Log the TAIL. Malformed JSON is almost always well-formed at the head, so slicing\n  // the first 200 characters hides the only part that matters.\n  throw new Error(`Claude devolvio JSON invalido (stop_reason=${stop}, ${raw.length} caracteres), final: ...${raw.slice(-200)}`);\n}\nreturn { json: { ...base, chunk: undefined, partial, token_count: Number($json.usage?.input_tokens || 0) + Number($json.usage?.output_tokens || 0) } };"
+      }
+    },
+    {
+      "id": "save-chunk",
+      "name": "Guardar fragmento",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+      "onError": "continueErrorOutput",
+        340,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO summary_chunks\n  (subject_type, subject_id, input_sha256, model, chunk_index, chunk_total, partial, token_count)\nVALUES ($1, $2::uuid, $3, $4, $5::int, $6::int, $7::jsonb, $8::int)\nON CONFLICT (subject_type, subject_id, input_sha256, model, chunk_index) DO NOTHING;\nSELECT $1::text AS subject_type, $2::uuid AS subject_id, $3::text AS input_sha256,\n       $4::text AS model, $9::text AS title;",
+        "options": {
+          "queryReplacement": "={{ [$json.subject_type, $json.subject_id, $json.input_sha256, $json.model, $json.chunk_index, $json.chunk_total, JSON.stringify($json.partial), $json.token_count, $json.title] }}"
+        }
+      }
+    },
+    {
+      "id": "group-partials",
+      "name": "Agrupar fragmentos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 0],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// The partials themselves live in summary_chunks now; this only has to collapse the\n// fan-out back to one item per subject so the reduce step runs once.\nconst groups = new Map();\nconst input = $input.all();\nfor (let index = 0; index < input.length; index++) {\n  const item = input[index];\n  const key = `${item.json.subject_type}:${item.json.subject_id}`;\n  if (groups.has(key)) continue;\n  groups.set(key, {\n    json: { ...item.json, chunk: undefined, chunk_index: undefined, partial: undefined, skip_map: undefined },\n    pairedItem: { item: index },\n  });\n}\nreturn [...groups.values()];"
+      }
+    },
+    {
+      "id": "gather-chunks",
+      "name": "Reunir fragmentos",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+      "onError": "continueErrorOutput",
+        700,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT $1::text AS subject_type, $2::uuid AS subject_id, $3::text AS input_sha256,\n       $4::text AS model, $5::text AS title,\n       coalesce(jsonb_agg(c.partial ORDER BY c.chunk_index), '[]'::jsonb) AS partials,\n       coalesce(sum(c.token_count), 0)::int AS token_count,\n       count(c.*)::int AS chunk_count\nFROM summary_chunks c\nWHERE c.subject_type = $1 AND c.subject_id = $2::uuid\n  AND c.input_sha256 = $3 AND c.model = $4;",
+        "options": {
+          "queryReplacement": "={{ [$json.subject_type, $json.subject_id, $json.input_sha256, $json.model, $json.title] }}"
+        }
+      }
+    },
+    {
+      "id": "reduce-summary",
+      "name": "Consolidar resumen",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 0],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+          { "name": "anthropic-version", "value": "2023-06-01" },
+          { "name": "content-type", "value": "application/json" }
+        ] },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5', max_tokens: 1800, temperature: 0, system: 'Eres editor legislativo. Consolida sin añadir hechos. Devuelve solamente JSON válido.', messages: [{ role: 'user', content: `Título: ${$json.title}\\nCombina estos resúmenes parciales, elimina duplicados y devuelve {\\\"tl_dr\\\":string,\\\"temas\\\":string[],\\\"decisiones\\\":string[],\\\"votaciones\\\":string[],\\\"proyectos_mencionados\\\":string[],\\\"citaciones\\\":string[],\\\"personas\\\":string[]}.\\n${JSON.stringify($json.partials)}` }] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "parse-final",
+      "name": "Preparar guardado",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 0],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const base = $('Reunir fragmentos').item.json;\nconst stop = $json.stop_reason;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nif (stop === 'max_tokens') {\n  throw new Error(`Consolidacion truncada en max_tokens tras ${raw.length} caracteres (${base.chunk_count} fragmentos)`);\n}\nlet summary;\ntry { summary = JSON.parse(raw); } catch {\n  throw new Error(`JSON final invalido (stop_reason=${stop}, ${raw.length} caracteres), final: ...${raw.slice(-200)}`);\n}\nconst bullets = [...(summary.temas || []), ...(summary.decisiones || [])];\nconst entities = { votaciones: summary.votaciones || [], proyectos_mencionados: summary.proyectos_mencionados || [], citaciones: summary.citaciones || [], personas: summary.personas || [] };\nreturn { json: { ...base, partials: undefined, tl_dr: summary.tl_dr, bullets, entities, token_count: Number(base.token_count || 0) + Number($json.usage?.input_tokens || 0) + Number($json.usage?.output_tokens || 0) } };"
+      }
+    },
+    {
+      "id": "save-summary",
+      "name": "Guardar resumen idempotente",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [960, 0],
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO summaries (subject_type, subject_id, input_sha256, model, tl_dr, bullets, entities, token_count)\nVALUES ($1, $2::uuid, $3, $4, $5, $6::jsonb, $7::jsonb, $8::int)\nON CONFLICT (subject_type, subject_id, model, input_sha256) DO NOTHING;\nUPDATE documents SET status = 'summarized', attempts = 0, error_message = NULL, locked_at = NULL, locked_by = NULL WHERE $1 = 'document' AND id = $2::uuid;\nUPDATE videos SET status = 'summarized', attempts = 0, error_message = NULL, locked_at = NULL, locked_by = NULL WHERE $1 = 'video' AND id = $2::uuid;\nDELETE FROM summary_chunks WHERE subject_type = $1 AND subject_id = $2::uuid AND input_sha256 = $3 AND model = $4;\nSELECT $2::uuid AS subject_id, $1::text AS subject_type;",
+        "options": { "queryReplacement": "={{ [$json.subject_type, $json.subject_id, $json.input_sha256, $json.model, $json.tl_dr, JSON.stringify($json.bullets), JSON.stringify($json.entities), $json.token_count] }}" }
+      }
+    },
+    {
+      "id": "summarize-record-failure",
+      "name": "Registrar fallo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        700,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Non-terminal failures keep locked_at on purpose: the 30-minute lease expiry is the\n-- retry backoff. Checkpointed partials in summary_chunks survive, so the retry resumes.\nUPDATE documents SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($3, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE $1 = 'document' AND id = $2::uuid;\nUPDATE videos SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($3, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE $1 = 'video' AND id = $2::uuid;",
+        "options": {
+          "queryReplacement": "={{ [$('Cargar fragmentos previos').item.json.subject_type, $('Cargar fragmentos previos').item.json.subject_id, String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Cada 5 minutos": { "main": [[{ "node": "Reclamar documento extraído", "type": "main", "index": 0 }, { "node": "Reclamar video transcrito", "type": "main", "index": 0 }]] },
+    "Reclamar documento extraído": { "main": [[{"node": "Cargar fragmentos previos", "type": "main", "index": 0}]] },
+    "Reclamar video transcrito": { "main": [[{"node": "Cargar fragmentos previos", "type": "main", "index": 0}]] },
+    "Crear fragmentos": { "main": [[{"node": "¿Fragmento pendiente?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Resumir fragmento": { "main": [[{"node": "Validar resumen parcial", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Validar resumen parcial": { "main": [[{"node": "Guardar fragmento", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Agrupar fragmentos": { "main": [[{"node": "Reunir fragmentos", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Consolidar resumen": { "main": [[{"node": "Preparar guardado", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Preparar guardado": { "main": [[{"node": "Guardar resumen idempotente", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Cargar fragmentos previos": { "main": [[{"node": "Crear fragmentos", "type": "main", "index": 0}]] },
+    "¿Fragmento pendiente?": { "main": [[{"node": "Resumir fragmento", "type": "main", "index": 0}], [{"node": "Agrupar fragmentos", "type": "main", "index": 0}]] },
+    "Guardar fragmento": { "main": [[{"node": "Agrupar fragmentos", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Reunir fragmentos": { "main": [[{"node": "Consolidar resumen", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Guardar resumen idempotente": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
+  "active": false,
+  "versionId": "e8245b93-530c-4202-98f4-5ce740ff6736",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

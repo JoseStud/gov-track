@@ -17,7 +17,7 @@
       "position": [-760, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at ASC NULLS LAST, created_at ASC\n  FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract'\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url;",
+        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at ASC NULLS LAST, created_at ASC\n  FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
         "options": {}
       }
     },
@@ -27,6 +27,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [-540, 0],
+      "onError": "continueErrorOutput",
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000,
@@ -43,9 +44,10 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [-320, 0],
+      "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const crypto = require('crypto');\nconst out = [];\nfor (let index = 0; index < $input.all().length; index++) {\n  const item = $input.all()[index];\n  const buffer = await this.helpers.getBinaryDataBuffer(index, 'data');\n  out.push({ json: { ...item.json, sha256: crypto.createHash('sha256').update(buffer).digest('hex') }, binary: item.binary });\n}\nreturn out;"
+        "jsCode": "const crypto = require('crypto');\nconst claims = $('Reclamar documento').all();\nconst input = $input.all();\nconst out = [];\nfor (let index = 0; index < input.length; index++) {\n  const item = input[index];\n  const buffer = await this.helpers.getBinaryDataBuffer(index, 'data');\n  out.push({\n    json: { ...claims[index].json, ...item.json, sha256: crypto.createHash('sha256').update(buffer).digest('hex') },\n    binary: item.binary,\n    pairedItem: { item: index },\n  });\n}\nreturn out;"
       }
     },
     {
@@ -54,6 +56,7 @@
       "type": "n8n-nodes-base.extractFromFile",
       "typeVersion": 1,
       "position": [-100, 0],
+      "onError": "continueErrorOutput",
       "parameters": { "operation": "pdf", "binaryPropertyName": "data", "options": {} }
     },
     {
@@ -62,9 +65,10 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [120, 0],
+      "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "const claimed = $('Reclamar documento').first().json;\nconst hashed = $('Calcular SHA-256').first().json;\nconst text = String($json.text || $json.data || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, title: claimed.title, file_url: claimed.file_url, sha256: hashed.sha256, text, needs_ocr: text.length < Number($env.OCR_TEXT_THRESHOLD || 500), doc_type: docType, needs_classification: !docType } };"
+        "jsCode": "const claimed = $json;\nconst hashed = $json;\nconst text = String($json.text || $json.data || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, title: claimed.title, file_url: claimed.file_url, sha256: hashed.sha256, text, needs_ocr: text.length < Number($env.OCR_TEXT_THRESHOLD || 500), doc_type: docType, needs_classification: !docType } };"
       }
     },
     {
@@ -81,6 +85,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [570, -100],
+      "onError": "continueErrorOutput",
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000,
@@ -102,6 +107,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [790, -100],
+      "onError": "continueErrorOutput",
       "parameters": { "mode": "runOnceForEachItem", "jsCode": "const base = $('Evaluar texto y título').item.json;\nreturn { json: { ...base, text: $json.text, sha256: $json.sha256 || base.sha256, ocr_used: true, page_count: $json.page_count } };" }
     },
     {
@@ -128,6 +134,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [1230, -100],
+      "onError": "continueErrorOutput",
       "retryOnFail": true,
       "maxTries": 3,
       "waitBetweenTries": 5000,
@@ -153,6 +160,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [1450, -100],
+      "onError": "continueErrorOutput",
       "parameters": { "mode": "runOnceForEachItem", "jsCode": "const base = $('¿Título no reconocido?').item.json;\nconst allowed = ['agenda','acta','ponencia','bill','acuerdo','ordenanza','resolucion','irrelevant'];\nconst raw = String($json.content?.[0]?.text || '').toLowerCase().trim();\nconst docType = allowed.find(value => raw.includes(value)) || 'irrelevant';\nreturn { json: { ...base, doc_type: docType } };" }
     },
     {
@@ -161,27 +169,46 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [1680, 0],
+      "onError": "continueErrorOutput",
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
+        "query": "WITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  attempts = 0, error_message = NULL,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
         "options": { "queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type || 'irrelevant'] }}" }
+      }
+    },
+    {
+      "id": "extract-record-failure",
+      "name": "Registrar fallo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        200,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Non-terminal failures deliberately keep locked_at: the lease expiry is the\n-- retry backoff. Clearing it here would burn all three attempts within minutes\n-- of a transient outage. Terminal failures release the lock and go to 'failed',\n-- which every claim query excludes via its status filter.\nUPDATE documents SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000),\n  last_failed_at = now(),\n  locked_at = CASE WHEN attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid;",
+        "options": {
+          "queryReplacement": "={{ [$('Reclamar documento').item.json.id, String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
+        }
       }
     }
   ],
   "connections": {
     "Cada 2 minutos": { "main": [[{ "node": "Reclamar documento", "type": "main", "index": 0 }]] },
     "Reclamar documento": { "main": [[{ "node": "Descargar PDF", "type": "main", "index": 0 }]] },
-    "Descargar PDF": { "main": [[{ "node": "Calcular SHA-256", "type": "main", "index": 0 }]] },
-    "Calcular SHA-256": { "main": [[{ "node": "Extraer texto n8n", "type": "main", "index": 0 }]] },
-    "Extraer texto n8n": { "main": [[{ "node": "Evaluar texto y título", "type": "main", "index": 0 }]] },
-    "Evaluar texto y título": { "main": [[{ "node": "¿Necesita OCR?", "type": "main", "index": 0 }]] },
+    "Descargar PDF": { "main": [[{"node": "Calcular SHA-256", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Calcular SHA-256": { "main": [[{"node": "Extraer texto n8n", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Extraer texto n8n": { "main": [[{"node": "Evaluar texto y título", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Evaluar texto y título": { "main": [[{"node": "¿Necesita OCR?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "¿Necesita OCR?": { "main": [[{ "node": "OCR sidecar", "type": "main", "index": 0 }], [{ "node": "Usar texto directo", "type": "main", "index": 0 }]] },
-    "OCR sidecar": { "main": [[{ "node": "Normalizar OCR", "type": "main", "index": 0 }]] },
-    "Normalizar OCR": { "main": [[{ "node": "¿Título no reconocido?", "type": "main", "index": 0 }]] },
+    "OCR sidecar": { "main": [[{"node": "Normalizar OCR", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Normalizar OCR": { "main": [[{"node": "¿Título no reconocido?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Usar texto directo": { "main": [[{ "node": "¿Título no reconocido?", "type": "main", "index": 0 }]] },
     "¿Título no reconocido?": { "main": [[{ "node": "Clasificar título económico", "type": "main", "index": 0 }], [{ "node": "Guardar extracción", "type": "main", "index": 0 }]] },
-    "Clasificar título económico": { "main": [[{ "node": "Aplicar clasificación", "type": "main", "index": 0 }]] },
-    "Aplicar clasificación": { "main": [[{ "node": "Guardar extracción", "type": "main", "index": 0 }]] }
+    "Clasificar título económico": { "main": [[{"node": "Aplicar clasificación", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Aplicar clasificación": { "main": [[{"node": "Guardar extracción", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Guardar extracción": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,
