@@ -54,7 +54,7 @@
       "position": [120, 0],
       "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "const base = $('Recopilar actividad diaria').item.json;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nlet digest;\ntry { digest = JSON.parse(raw); } catch { throw new Error(`Digest JSON inválido: ${raw.slice(0,200)}`); }\nreturn { json: { ...base, title: digest.title, tl_dr: digest.tl_dr, highlights: digest.highlights || [] } };"
+        "jsCode": "const base = $('Recopilar actividad diaria').item.json;\nconst stop = $json.stop_reason;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nif (stop === 'max_tokens') {\n  throw new Error(`Digest truncado en max_tokens tras ${raw.length} caracteres`);\n}\nlet digest;\ntry { digest = JSON.parse(raw); } catch {\n  throw new Error(`Digest JSON invalido (stop_reason=${stop}, ${raw.length} caracteres), final: ...${raw.slice(-200)}`);\n}\nreturn { json: { ...base, title: digest.title, tl_dr: digest.tl_dr, highlights: digest.highlights || [] } };"
       }
     },
     {

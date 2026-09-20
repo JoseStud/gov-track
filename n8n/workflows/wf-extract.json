@@ -150,7 +150,7 @@
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
-        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_CLASSIFIER_MODEL || 'claude-haiku-4-5', max_tokens: 40, temperature: 0, messages: [{ role: 'user', content: `Clasifica este título colombiano en exactamente una etiqueta: agenda, acta, ponencia, bill, acuerdo, ordenanza, resolucion, irrelevant. Título: ${$json.title}` }] }) }}",
+        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_CLASSIFIER_MODEL || 'claude-haiku-4-5', max_tokens: 40, temperature: 0, system: 'Responde con una sola palabra de la lista, en minusculas, sin acentos, sin puntuacion y sin explicacion.', messages: [{ role: 'user', content: `Clasifica este título colombiano en exactamente una etiqueta: agenda, acta, ponencia, bill, acuerdo, ordenanza, resolucion, irrelevant. Título: ${$json.title}` }] }) }}",
         "options": { "timeout": 60000 }
       }
     },
@@ -161,7 +161,7 @@
       "typeVersion": 2,
       "position": [1450, -100],
       "onError": "continueErrorOutput",
-      "parameters": { "mode": "runOnceForEachItem", "jsCode": "const base = $('¿Título no reconocido?').item.json;\nconst allowed = ['agenda','acta','ponencia','bill','acuerdo','ordenanza','resolucion','irrelevant'];\nconst raw = String($json.content?.[0]?.text || '').toLowerCase().trim();\nconst docType = allowed.find(value => raw.includes(value)) || 'irrelevant';\nreturn { json: { ...base, doc_type: docType } };" }
+      "parameters": {"mode": "runOnceForEachItem", "jsCode": "const base = $('¿Título no reconocido?').item.json;\nconst allowed = ['agenda','acta','ponencia','bill','acuerdo','ordenanza','resolucion','irrelevant'];\nconst stop = $json.stop_reason;\n// Strip accents before matching. The prompt lists unaccented labels, but Spanish output\n// routinely comes back accented as \"resolucion\", which never matched and fell straight\n// through to the irrelevant default below.\nconst raw = String($json.content?.[0]?.text || '')\n  .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')\n  .toLowerCase().replace(/[^a-z]+/g, ' ').trim();\nif (stop === 'max_tokens') {\n  throw new Error(`Clasificador truncado en max_tokens: \"${raw}\"`);\n}\n// Whole-token match, and exactly one of them. The previous\n// `allowed.find(v => raw.includes(v))` returned the earliest label appearing ANYWHERE\n// in the response, so \"una agenda o acta\" classified as agenda -- not because it\n// matched better, but because 'agenda' comes first in the array.\nconst tokens = new Set(raw.split(' ').filter(Boolean));\nconst matches = allowed.filter(value => tokens.has(value));\nif (matches.length !== 1) {\n  // Never default to 'irrelevant'. wf-summarize excludes irrelevant permanently, so a\n  // model hiccup -- an empty response, a preamble, a refusal -- would silently and\n  // irreversibly drop the document from the archive, with no error and no retry.\n  // Throwing hands it to Registrar fallo, which records it and lets the lease retry.\n  throw new Error(`Clasificador devolvio ${matches.length} etiquetas validas (stop_reason=${stop}): \"${raw.slice(0, 200)}\"`);\n}\nreturn { json: { ...base, doc_type: matches[0] } };"}
     },
     {
       "id": "update-document",
@@ -173,7 +173,7 @@
       "parameters": {
         "operation": "executeQuery",
         "query": "WITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  attempts = 0, error_message = NULL,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
-        "options": { "queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type || 'irrelevant'] }}" }
+        "options": {"queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type ?? null] }}"}
       }
     },
     {
