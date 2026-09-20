@@ -4,9 +4,22 @@ Architectural review of Congreso Watch, 2026-09-20. Findings from a full read of
 schema, the extractor sidecar, all seven n8n workflows, the web layer, and the wiki.
 
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
-evidence that produced it and a concrete fix. Nothing here has been applied.
+evidence that produced it and a concrete fix.
 
-**Summary of counts:** 11 critical · 4 structural · 4 security · 12 minor.
+**Summary of counts:** 12 critical · 4 structural · 4 security · 14 minor.
+
+**Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
+`fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
+what was verified, and what deliberately was not. Addressed there:
+CW-01, CW-02, CW-06, CW-13, CW-24, CW-25, CW-31, CW-32, CW-33, CW-34. Everything else
+in this document is still open. Two caveats carried over from that work: no change
+inside an n8n workflow has been executed, because n8n runs outside this Compose
+project; and CW-21 was left alone on purpose, because changing the model string
+re-summarizes the whole archive.
+
+**Found while remediating.** CW-32, CW-33 and CW-34 were discovered by reading how the
+model steps handle their own output. They are code-reading rather than measurement,
+except where marked.
 
 **Empirical validation, 2026-09-20.** CW-02, CW-03 and CW-13 were re-tested against the
 running stack and live YouTube sources; CW-24 through CW-31 were discovered by that
@@ -31,6 +44,7 @@ severity *downward*.
   - [CW-25 — Aborted transcriptions orphan uncancellable threads](#cw-25--aborted-transcriptions-orphan-uncancellable-threads) ▸
   - [CW-26 — Channel→body attribution is impossible as designed](#cw-26--channelbody-attribution-is-impossible-as-designed) ▸
   - [CW-27 — Video ingest has no cursor, so outages lose videos permanently](#cw-27--video-ingest-has-no-cursor-so-outages-lose-videos-permanently)
+  - [CW-33 — The title classifier fails closed, deleting documents silently](#cw-33--the-title-classifier-fails-closed-deleting-documents-silently)
 - [Structural](#structural)
 - [Security](#security)
 - [Minor](#minor)
@@ -38,6 +52,8 @@ severity *downward*.
   - [CW-29 — The Asamblea de Bolívar channel is empty](#cw-29--the-asamblea-de-bolívar-channel-is-empty) ▸
   - [CW-30 — Every caption track is downloaded twice](#cw-30--every-caption-track-is-downloaded-twice) ▸
   - [CW-31 — No way to force or redo a transcription](#cw-31--no-way-to-force-or-redo-a-transcription)
+  - [CW-32 — `stop_reason` is never checked, and the error message misdirects](#cw-32--stop_reason-is-never-checked-and-the-error-message-misdirects)
+  - [CW-34 — A reduce-step failure discards every paid map call](#cw-34--a-reduce-step-failure-discards-every-paid-map-call)
 - [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
 - [Appendix B — What is working well](#appendix-b--what-is-working-well)
 - [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
@@ -728,6 +744,65 @@ yt-dlp --flat-playlist --playlist-end 200 --print "%(id)s|%(title)s" \
 
 ---
 
+### CW-33 — The title classifier fails closed, deleting documents silently
+
+**Severity:** critical · **Area:** `wf-extract` → `Aplicar clasificación`
+
+```js
+const docType = allowed.find(value => raw.includes(value)) || 'irrelevant';
+```
+
+`wf-summarize` claims with `d.doc_type <> 'irrelevant'`, and nothing ever revisits an
+irrelevant row. So every classifier failure — an empty response, a chatty preamble, a
+refusal, a retry budget exhausted — resolves to `irrelevant` and **removes the document
+from the archive permanently**, with no error, no retry and no way to find it again.
+
+This is the only defect in this document that destroys content rather than costing
+money or time. It is also the only one the failure path in
+[CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline) cannot catch, because nothing
+fails: the node returns a valid label and the row proceeds happily to a state that
+excludes it forever.
+
+Two further problems in the same line:
+
+- `raw` is lowercased but never unaccented. `resolución` does not contain `resolucion`,
+  so the accented spelling — the one a Spanish-language model actually returns — falls
+  into the black hole.
+- `find` + `includes` returns the *first array element* appearing anywhere in the
+  response. `"una agenda o acta"` classifies as `agenda`, because `agenda` is earlier in
+  the array, not because it matched better.
+
+**▸ Measured.** The real node code, run against nine plausible model responses:
+
+| Model returns | Before | After |
+|---|---|---|
+| `acta` | `acta` | `acta` |
+| `resolución` | **`irrelevant`** | `resolucion` |
+| `Resolución.` | **`irrelevant`** | `resolucion` |
+| `una agenda o acta` | **`agenda`** | retry (2 labels) |
+| `` (empty) | **`irrelevant`** | retry (0 labels) |
+| `Lo siento, no puedo clasificar esto.` | **`irrelevant`** | retry (0 labels) |
+| `La etiqueta es: ponencia` | `ponencia` | `ponencia` |
+| `irrelevant` | `irrelevant` | `irrelevant` |
+| truncated at `max_tokens` | **`irrelevant`** | retry (truncation) |
+
+Five of nine silently dropped the document. The accent case is not hypothetical: the
+prompt lists unaccented labels, but nothing constrains the model to echo them, and the
+node had no system prompt at all.
+
+**Two more paths default into the same hole**, both also fixed:
+
+- `Guardar extracción`'s parameters end with `$json.doc_type || 'irrelevant'`.
+- `d.doc_type <> 'irrelevant'` evaluates to `NULL` — and therefore excludes — for any
+  document whose `doc_type` is `NULL`. `IS DISTINCT FROM` is what `web/lib/db.ts`
+  already uses for the same test.
+
+**Fix.** Applied: accent-stripped whole-token matching, exactly one label required,
+anything else throws into `Registrar fallo` so the lease retries it. `irrelevant` now
+means the model said irrelevant, never that the model failed.
+
+---
+
 ## Structural
 
 ### CW-08 — Business logic is trapped in JSON string literals
@@ -1371,6 +1446,64 @@ class TranscriptRequest(BaseModel):
 Store `transcript_source` (the column already exists) so caption-derived and
 Whisper-derived transcripts stay distinguishable in the UI, the same way `ocr_used` is
 disclosed for documents.
+
+---
+
+### CW-32 — `stop_reason` is never checked, and the error message misdirects
+
+**Severity:** minor · **Area:** `wf-summarize`, `wf-digest`, `wf-extract`
+
+`stop_reason` appears nowhere in any workflow. Four nodes ask for JSON under a token
+ceiling and parse the result with a bare `JSON.parse`:
+
+| Node | `max_tokens` |
+|---|---|
+| `wf-summarize` → `Resumir fragmento` | 1400 |
+| `wf-summarize` → `Consolidar resumen` | 1800 |
+| `wf-digest` → `Redactar digest` | 900 |
+| `wf-extract` → `Clasificar título económico` | 40 |
+
+When the model hits the ceiling the JSON is truncated and `JSON.parse` throws
+`Claude devolvió JSON inválido`. Under [CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline)
+the row then retries forever, and no retry can help: the model did not produce bad JSON,
+it ran out of budget, and it will run out again identically at temperature 0.
+
+The diagnostic is worse than the defect. The error logs `raw.slice(0, 200)` — the
+**first** 200 characters — and a truncated JSON object is always perfectly well-formed
+at the head. The operator sees valid JSON inside an "invalid JSON" error and has no
+indication that length is the problem.
+
+**Severity note.** Minor rather than critical because the consequence is bounded once
+CW-01's attempt counter exists, and because **how often this actually fires is
+unmeasured**. It is listed at all because when it does fire it is a poison pill whose
+error message points away from the cause.
+
+**Fix.** Applied: `stop_reason === 'max_tokens'` is now its own failure class with its
+own message, and parse failures log the tail rather than the head. The cheap way to
+learn the real frequency is to record `stop_reason` for a week and count.
+
+---
+
+### CW-34 — A reduce-step failure discards every paid map call
+
+**Severity:** minor · **Area:** `wf-summarize`
+
+`summaries` holds one row per subject, written only after the reduce step succeeds. The
+per-chunk summaries live in n8n execution memory and nowhere else. A failure at chunk 16
+of 16 — or at the consolidation call that follows — discards all sixteen paid calls, and
+the retry pays for every one of them again.
+
+Bounded at three attempts once [CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline)
+lands, which is why this is minor rather than critical; before that fix it was unbounded,
+because the same document was reclaimed every 30 minutes forever.
+
+**Fix.** Applied as migration `003_summary_chunks.sql`: each partial is checkpointed the
+moment it validates, keyed on `(subject_type, subject_id, input_sha256, model,
+chunk_index)`. `Crear fragmentos` skips indices already stored, so a retry resumes rather
+than restarts, and a `¿Fragmento pendiente?` branch skips the map stage entirely when
+every chunk is already checkpointed. The checkpoint is dropped once the consolidated
+summary is saved. Keying on the input hash and the model means a content change or a
+model change correctly invalidates it — the same invariant `summaries` already uses.
 
 ---
 

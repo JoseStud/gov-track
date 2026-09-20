@@ -1,6 +1,7 @@
 # Remediation plan — agentic workloads
 
-**Created 2026-09-20.** Companion to [open-issues.md](open-issues.md). Scope is the
+**Created 2026-09-20. Applied 2026-09-20** — see [Status](#status) for what was
+verified and what could not be. Companion to [open-issues.md](open-issues.md). Scope is the
 unattended, model-driven half of the pipeline: `wf-extract`, `wf-summarize`,
 `wf-digest`, and the extractor sidecar.
 
@@ -36,15 +37,15 @@ last, and the phases are numbered in dependency order, not severity order.
 
 ## Phase 0 — Preconditions and one-liners
 
-- [ ] **0.1 — `git init`** (CW-10). Phases 1–2 rewrite seven workflow JSON files with no
+- [x] **0.1 — `git init`** (CW-10). Phases 1–2 rewrite seven workflow JSON files with no
       undo. `.gitignore` already excludes `.env`, `node_modules/`, `postgres-data/`.
-- [ ] **0.2 — `requests==2.32.3` → `services/extractor/requirements.txt`** (CW-24).
+- [x] **0.2 — `requests==2.32.3` → `services/extractor/requirements.txt`** (CW-24).
       `faster-whisper==1.1.1` imports `requests` without declaring it, and relied on
       `huggingface-hub` to supply it; `huggingface_hub` 1.x dropped `requests` for
       `httpx`. Whisper is 100% broken in the shipped image without this line. Verified
       by container-local install during the Appendix C testing; that install was
       reverted by the rebuild.
-- [ ] **0.3 — `retryOnFail` on the five model/sidecar HTTP nodes.** No schema change.
+- [x] **0.3 — `retryOnFail` on the five model/sidecar HTTP nodes.** No schema change.
       Today a single 429 or 529 kills the execution mid map/reduce and discards every
       paid call made so far in it.
 
@@ -68,19 +69,19 @@ controls in Phases 2 and 4 exist. Left untouched by this plan on purpose.
 CW-01 and CW-02. The keystone: nearly everything downstream depends on a row being able
 to stop being retried.
 
-- [ ] **1.1 — `db/migrations/002_failure_tracking.sql`.** `attempts` and
+- [x] **1.1 — `db/migrations/002_failure_tracking.sql`.** `attempts` and
       `last_failed_at` on `documents` and `videos`; partial indexes so claim queries
       stay cheap as the failed set grows; a `pipeline_failures` view for operators.
-- [ ] **1.2 — Count the attempt on claim, not on success.** A crashed execution never
+- [x] **1.2 — Count the attempt on claim, not on success.** A crashed execution never
       reaches a success handler, so incrementing there means a crash loop is free. All
       four claim queries: `wf-extract`, both claims in `wf-summarize`, `wf-bills`.
       Adds an `attempts < 3` guard and returns `attempts` so the error handler knows
       whether this was the last try.
-- [ ] **1.3 — A `Registrar fallo` node per workflow**, wired to the error output of
+- [x] **1.3 — A `Registrar fallo` node per workflow**, wired to the error output of
       every fallible node. Writes `error_message`, sets `last_failed_at`, releases the
       lease, and transitions to `status = 'failed'` at `attempts >= 3`.
-- [ ] **1.4 — Exclude `status = 'failed'` from every claim query.**
-- [ ] **1.5 — Surface it.** Backlog and failure counts in the homepage source panel.
+- [x] **1.4 — Exclude `status = 'failed'` from every claim query.**
+- [x] **1.5 — Surface it.** Backlog and failure counts in the homepage source panel.
       A queue that grows without bound is currently invisible; so is a poison pill.
 
 ---
@@ -107,9 +108,9 @@ is worse than the bug: the error logs `raw.slice(0, 200)` — the **first** 200 
 which in a truncation are always perfectly well-formed. The operator sees valid JSON in
 an "invalid JSON" error.
 
-- [ ] Treat `stop_reason === "max_tokens"` as its own failure class with a distinct
+- [x] Treat `stop_reason === "max_tokens"` as its own failure class with a distinct
       message, separate from a genuine parse failure.
-- [ ] Log the tail of the response, not the head, on parse failure.
+- [x] Log the tail of the response, not the head, on parse failure.
 
 *Untested.* Whether truncation actually fires at 1400 tokens on dense legislative chunks
 is unknown. The cheap test is to record `stop_reason` and count over a week.
@@ -136,10 +137,10 @@ Two further problems in the same line:
   response. `"una agenda o acta"` classifies as `agenda`, because `agenda` is earlier in
   the array — not because it matched better.
 
-- [ ] Unparseable → `null` and throw, so it becomes a Phase 1 failure record.
+- [x] Unparseable → `null` and throw, so it becomes a Phase 1 failure record.
       `irrelevant` must mean the model said irrelevant, never that the model failed.
-- [ ] Normalize accents before matching; match the whole response, not a substring.
-- [ ] Give the classifier a system prompt constraining it to a bare label.
+- [x] Normalize accents before matching; match the whole response, not a substring.
+- [x] Give the classifier a system prompt constraining it to a bare label.
 
 ### 2.3 — Persist map-step partials **(NEW — CW-34)**
 
@@ -148,12 +149,12 @@ map results live in n8n execution memory and nowhere else. A failure at chunk 16
 discards all sixteen paid calls — and under CW-01 the row is reclaimed 30 minutes later
 and all sixteen are paid again, forever.
 
-- [ ] New table `summary_chunks`, unique on
+- [x] New table `summary_chunks`, unique on
       `(subject_type, subject_id, input_sha256, model, chunk_index)`.
-- [ ] Insert each partial as soon as it validates.
-- [ ] `Crear fragmentos` skips chunk indices already stored, so a retry resumes rather
+- [x] Insert each partial as soon as it validates.
+- [x] `Crear fragmentos` skips chunk indices already stored, so a retry resumes rather
       than restarts.
-- [ ] Delete the chunk set once the consolidated summary is saved.
+- [x] Delete the chunk set once the consolidated summary is saved.
 
 Keying on `input_sha256` and `model` means a content change or a model change correctly
 invalidates the cache — the same invariant `summaries` already uses.
@@ -162,17 +163,17 @@ invalidates the cache — the same invariant `summaries` already uses.
 
 ## Phase 3 — Bound the expensive work
 
-- [ ] **3.1 — CW-25: move Whisper into a subprocess.** The `asyncio.wait_for` fix
+- [x] **3.1 — CW-25: move Whisper into a subprocess.** The `asyncio.wait_for` fix
       sketched in Appendix A is a trap: it returns an error to the caller but does not
       stop the thread. Measured, the CPU kept burning for 317s after the client
       disconnected, with memory still growing and zero log output. `asyncio.to_thread`
       runs on a `ThreadPoolExecutor` and is uncancellable by construction. Only running
       the model in a child process — via the existing `_run()` helper, which already
       does `process.kill()` on timeout — actually reclaims the CPU.
-- [ ] **3.2 — CW-13: concurrency limit on the sidecar.** A semaphore around the OCR and
+- [x] **3.2 — CW-13: concurrency limit on the sidecar.** A semaphore around the OCR and
       transcription paths; return 429 when saturated rather than queueing unboundedly.
       Measured cost of one Whisper run: ~389% CPU, 1.36 GiB, 0.23x realtime.
-- [ ] **3.3 — CW-31: `force_whisper` on `/transcript`**, mirroring `/pdf-text`'s
+- [x] **3.3 — CW-31: `force_whisper` on `/transcript`**, mirroring `/pdf-text`'s
       `force_ocr`. Currently there is no way to re-transcribe a video with poor
       auto-captions, and every transcript in the archive is machine-generated (measured:
       0% manual captions across 60 videos). Also unblocks the warm-cache benchmark that
@@ -187,11 +188,13 @@ number without that measurement is guessing. Left open.
 
 ## Phase 4 — Throughput
 
-- [ ] **4.1 — CW-06: raise the claim batch** from `LIMIT 1` to `LIMIT 10`.
+- [x] **4.1 — CW-06: raise the claim batch.** `wf-extract` and `wf-bills` to 10;
+      `wf-summarize` to **3, not 10** — it is the only stage with a per-item model cost,
+      and 3 subjects x 2 claims x up to 16 chunks is already 96 calls per tick.
       `FOR UPDATE SKIP LOCKED` is already in every claim query and is pointless at
       `LIMIT 1` — with a single worker there is never contention to skip. The correct
       primitive is present and unused.
-- [ ] **4.2 — Flip claim ordering to `DESC`.** All three processing workflows drain
+- [x] **4.2 — Flip claim ordering to `DESC`.** All three processing workflows drain
       oldest-first while the homepage renders newest-first, so under any backlog the
       view the product is built around is the last to fill.
 
@@ -201,4 +204,92 @@ Last on purpose. See [Ordering constraint](#ordering-constraint).
 
 ## Status
 
-Filled in as the phases land. See the bottom of this file after application.
+All five phases applied, on branch `fix/agentic-workloads`, one commit per phase.
+`git init` was step 0.1, so the baseline is commit 1 and every change is reversible.
+
+### What was verified, and how
+
+| Change | Verification | Level |
+|---|---|---|
+| Migrations 002/003 | Applied twice against the running Postgres; idempotent | **Executed** |
+| Claim / failure / checkpoint SQL | One transaction exercising claim → checkpoint → replay → resume → fail → terminal → success, rolled back | **Executed** |
+| Claim query plans | `EXPLAIN` on all four: index scans on the new partial indexes, no seq scans | **Executed** |
+| CW-24 (`requests`) | `import faster_whisper` in the rebuilt image | **Executed** |
+| CW-25 (orphans) | Client abort mid-transcription, `docker stats` until idle | **Measured** |
+| CW-13 (concurrency) | 3 concurrent jobs against a limit of 2 | **Measured** |
+| CW-31 (`force_whisper`) | Live call returning `source=whisper` on a captioned video | **Measured** |
+| Classifier logic | The real node code run in Node against nine model responses | **Executed** |
+| Web tier | `tsc --noEmit` and `next build` | **Executed** |
+| **Everything inside the n8n JSON** | **Nothing** | **Unverified** |
+
+### The one thing to be careful about
+
+**n8n runs outside this Compose project and is not running here, so not one workflow
+change was executed.** The SQL inside those nodes was run against the real database and
+the classifier JavaScript was run against real inputs, but the n8n-specific wiring was
+not: error outputs (`onError: continueErrorOutput` and the `main[1]` connections),
+paired-item tracing, `itemMatching()`, and the `¿Fragmento pendiente?` branch exist only
+as JSON that n8n has never loaded.
+
+Import the seven files into a real n8n, run each workflow manually once — which
+`n8n/README.md` already tells you to do before activating — and check three things
+specifically:
+
+1. A forced failure routes to `Registrar fallo` and the row gets an `error_message`.
+2. `$('Cargar fragmentos previos').item` resolves on the error branch. If paired-item
+   tracing does not survive a node failure in your n8n version, that expression returns
+   nothing and the failure is recorded against no row.
+3. A summarization killed between the map and reduce steps resumes on the next claim
+   rather than re-paying for the chunks. `SELECT count(*) FROM summary_chunks` between
+   runs is the whole test.
+
+### Corrections the work forced
+
+- **CW-25's fix was wrong the first time, and measurement caught it.** Moving Whisper
+  into a subprocess and adding a `CancelledError` branch to `_run` was not enough: the
+  orphan still ran **101 seconds** past the client abort. Uvicorn does not cancel the
+  handler task when a client disconnects, so `CancelledError` never fired and the job
+  simply finished. The fix that works polls `request.is_disconnected()` and cancels the
+  task explicitly. Re-measured: **317s → 7s**. The plan's own framing — that
+  `asyncio.wait_for` is a trap because it returns without stopping the work — turned out
+  to apply to the first replacement too.
+- **CW-33 was worse than described.** Two more paths defaulted into the same black hole:
+  the `|| 'irrelevant'` fallback in `Guardar extracción`'s parameters, and
+  `wf-summarize` claiming on `doc_type <> 'irrelevant'`, which is `NULL` — and therefore
+  excludes — for any document with no `doc_type` at all.
+- **Phase 4 was more invasive than "change 1 to 10".** `Calcular SHA-256` matched claims
+  by array position, which silently attributes one document's hash and title to another
+  row as soon as an item is dropped by an error output. Fixed with `itemMatching()`.
+- **Warm-cache Whisper is faster than reported.** `force_whisper` made the measurement
+  possible: 969s of audio in 163s, **0.17x realtime**, against the 0.23x in Appendix C
+  that included the model download. A 249-minute caption-less session is therefore
+  ~42 minutes, not ~57 — still over the 30-minute n8n timeout, so CW-02's conclusion is
+  unchanged.
+
+### Found while applying, fixed in passing
+
+An upstream 404 escaped `_download` as an unhandled `httpx.HTTPStatusError` and surfaced
+as a **500**. With Phase 0.3's `retryOnFail` now in place, a permanently missing file
+would have looked like a transient server fault and been retried as one. Mapped to
+422 for 4xx and 502 for 5xx.
+
+### Deliberately not done
+
+- **CW-21, the model identifiers.** Still `claude-sonnet-4-5` / `claude-haiku-4-5`
+  everywhere. The model string is part of the `summaries` uniqueness key, so changing it
+  re-summarizes the entire archive at full cost. That is the operator's budget decision,
+  and nothing here should make it silently.
+- **CW-03's chunk ceiling.** Video is a measured near-miss; the document case is still
+  unmeasured, and an OCR'd 400-page acta is what would answer it. Changing the number
+  without that measurement is guessing.
+- **CW-09, testing.** Three tests now cover the extractor changes, but the Dockerfile
+  still does not copy `tests/` into the image, so they only run against a bind mount or
+  a local environment. The wider testing gap is untouched.
+
+### Operational note
+
+`EXTRACTOR_MAX_CONCURRENT_JOBS` defaults to 2 and `WHISPER_TIMEOUT_SECONDS` to 1500,
+chosen to expire just inside `wf-ingest-video`'s 1800000 ms node timeout so the
+extractor returns a real 504 rather than having the caller give up on it. Both belong in
+`.env` for a real deployment. There is no `.env` in this working tree, so the stack is
+running on the Compose defaults — including `EXTRACTOR_API_KEY=change-me-too`.
