@@ -1,0 +1,58 @@
+{
+  "name": "Congreso Watch · Proyectos y sesiones",
+  "nodes": [
+    {
+      "id": "bills-trigger",
+      "name": "Cada 10 minutos",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-700, 0],
+      "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 10 }] } }
+    },
+    {
+      "id": "claim-bill-doc",
+      "name": "Reclamar documento resumido",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-470, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'summarized' AND coalesce((metadata->>'bill_events_processed')::boolean, false) = false\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at ASC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-bills' FROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.body_id, d.title, d.raw_text, d.doc_type, d.published_at;",
+        "options": {}
+      }
+    },
+    {
+      "id": "derive-events",
+      "name": "Derivar identidad y etapa",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-220, 0],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const fold = value => String(value || '').normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nconst source = fold(`${$json.title}\\n${String($json.raw_text || '').slice(0, 8000)}`);\nconst found = new Map();\nconst patterns = [\n  { prefix: 'PA', re: /(?:P\\.?\\s*A\\.?|PROYECTO\\s+DE\\s+ACUERDO)\\s*(?:N[O°º.]*)?\\s*(\\d{1,4})\\s*(?:DE|\\/|-)\\s*(20\\d{2})/g },\n  { prefix: 'PL', re: /PROYECTO\\s+DE\\s+LEY\\s*(?:N[O°º.]*)?\\s*(\\d{1,4})\\s*(?:DE|\\/|-)\\s*(20\\d{2})/g },\n  { prefix: 'AC', re: /\\bACUERDO\\s*(?:N[O°º.]*)?\\s*(\\d{1,4})\\s*(?:DE|\\/|-)\\s*(20\\d{2})/g },\n  { prefix: 'ORD', re: /\\bORDENANZA\\s*(?:N[O°º.]*)?\\s*(\\d{1,4})\\s*(?:DE|\\/|-)\\s*(20\\d{2})/g }\n];\nfor (const pattern of patterns) {\n  for (const match of source.matchAll(pattern.re)) {\n    const numero = `${pattern.prefix}-${match[1].padStart(3, '0')}-${match[2]}`;\n    found.set(numero, { numero });\n  }\n}\nlet stage = 'documento publicado';\nif (/PONENCIA.*SEGUNDO|PONENCIA.*II\\s+DEBATE/.test(source)) stage = 'ponencia para segundo debate';\nelse if (/PONENCIA.*PRIMER|PONENCIA.*I\\s+DEBATE/.test(source)) stage = 'ponencia para primer debate';\nelse if (/SEGUNDO\\s+DEBATE|II\\s+DEBATE/.test(source)) stage = 'segundo debate';\nelse if (/PRIMER\\s+DEBATE|I\\s+DEBATE/.test(source)) stage = 'primer debate';\nelse if (/SANCION/.test(source)) stage = 'sanción';\nelse if (/RADIC/.test(source)) stage = 'radicación';\nconst months = { ENERO:1, FEBRERO:2, MARZO:3, ABRIL:4, MAYO:5, JUNIO:6, JULIO:7, AGOSTO:8, SEPTIEMBRE:9, OCTUBRE:10, NOVIEMBRE:11, DICIEMBRE:12 };\nconst dateMatch = fold($json.title).match(/(?:LUNES|MARTES|MIERCOLES|JUEVES|VIERNES|SABADO|DOMINGO)?\\s*(\\d{1,2})\\s+DE\\s+([A-Z]+)\\s+(?:DE\\s+)?(20\\d{2})/);\nlet sessionDate = null;\nif (dateMatch && months[dateMatch[2]]) sessionDate = `${dateMatch[3]}-${String(months[dateMatch[2]]).padStart(2, '0')}-${dateMatch[1].padStart(2, '0')}`;\nconst corporation = /COMISION\\s+([A-Z]+|\\d+)/.test(source) ? `comisión ${source.match(/COMISION\\s+([A-Z]+|\\d+)/)[1].toLowerCase()}` : 'plenaria';\nreturn { json: { ...$json, raw_text: undefined, bills: [...found.values()].map(b => ({ ...b, stage, event_date: String($json.published_at || new Date().toISOString()).slice(0,10) })), session_date: ['agenda','acta'].includes($json.doc_type) ? (sessionDate || String($json.published_at || '').slice(0,10) || null) : null, corporation } };"
+      }
+    },
+    {
+      "id": "save-events",
+      "name": "Guardar proyectos y sesión",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [40, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH payload AS (SELECT value AS item FROM jsonb_array_elements($4::jsonb)),\nupserted_bills AS (\n  INSERT INTO bills (body_id, numero, estado, first_seen_at, last_movement_at)\n  SELECT $2::uuid, item->>'numero', item->>'stage', (item->>'event_date')::date, (item->>'event_date')::date FROM payload\n  ON CONFLICT (body_id, numero) DO UPDATE SET estado = EXCLUDED.estado, last_movement_at = GREATEST(bills.last_movement_at, EXCLUDED.last_movement_at)\n  RETURNING id, numero\n), events AS (\n  INSERT INTO bill_events (bill_id, event_date, stage, document_id)\n  SELECT b.id, (p.item->>'event_date')::date, p.item->>'stage', $1::uuid\n  FROM payload p JOIN upserted_bills b ON b.numero = p.item->>'numero'\n  ON CONFLICT DO NOTHING RETURNING id\n), session_upsert AS (\n  INSERT INTO sessions (body_id, session_date, corporation, title, agenda_document_id, minutes_document_id)\n  SELECT $2::uuid, $5::date, $6, $7, CASE WHEN $3 = 'agenda' THEN $1::uuid END, CASE WHEN $3 = 'acta' THEN $1::uuid END\n  WHERE $5::text IS NOT NULL AND $5::text <> ''\n  ON CONFLICT (body_id, session_date, corporation) DO UPDATE SET\n    title = coalesce(sessions.title, EXCLUDED.title),\n    agenda_document_id = coalesce(EXCLUDED.agenda_document_id, sessions.agenda_document_id),\n    minutes_document_id = coalesce(EXCLUDED.minutes_document_id, sessions.minutes_document_id)\n  RETURNING id\n), document_update AS (\n  UPDATE documents SET metadata = jsonb_set(metadata, '{bill_events_processed}', 'true'::jsonb), locked_at = NULL, locked_by = NULL WHERE id = $1::uuid\n)\nSELECT (SELECT count(*) FROM events)::int AS events_created, (SELECT count(*) FROM session_upsert)::int AS sessions_touched;",
+        "options": { "queryReplacement": "={{ [$json.id, $json.body_id, $json.doc_type, JSON.stringify($json.bills), $json.session_date, $json.corporation, $json.title] }}" }
+      }
+    }
+  ],
+  "connections": {
+    "Cada 10 minutos": { "main": [[{ "node": "Reclamar documento resumido", "type": "main", "index": 0 }]] },
+    "Reclamar documento resumido": { "main": [[{ "node": "Derivar identidad y etapa", "type": "main", "index": 0 }]] },
+    "Derivar identidad y etapa": { "main": [[{ "node": "Guardar proyectos y sesión", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
+  "active": false,
+  "versionId": "b0d926f8-38c4-45df-b51b-876e68750d6f",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

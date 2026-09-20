@@ -1,0 +1,153 @@
+{
+  "name": "Congreso Watch · Resumir documentos y videos",
+  "nodes": [
+    {
+      "id": "summary-trigger",
+      "name": "Cada 5 minutos",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-980, 0],
+      "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 5 }] } }
+    },
+    {
+      "id": "claim-doc",
+      "name": "Reclamar documento extraído",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-760, -120],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH candidate AS (\n  SELECT d.id FROM documents d\n  WHERE d.status = 'extracted' AND d.doc_type <> 'irrelevant'\n    AND d.raw_text IS NOT NULL\n    AND (d.locked_at IS NULL OR d.locked_at < now() - interval '30 minutes')\n    AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.subject_type = 'document' AND s.subject_id = d.id AND s.model = $1 AND s.input_sha256 = d.sha256)\n  ORDER BY d.published_at ASC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-summarize' FROM candidate c WHERE d.id = c.id\nRETURNING d.id AS subject_id, 'document'::text AS subject_type, d.sha256 AS input_sha256, d.title, d.raw_text AS content, d.published_at;",
+        "options": { "queryReplacement": "={{ [$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'] }}" }
+      }
+    },
+    {
+      "id": "claim-video",
+      "name": "Reclamar video transcrito",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-760, 120],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH candidate AS (\n  SELECT v.id FROM videos v\n  WHERE v.status = 'extracted' AND v.transcript IS NOT NULL\n    AND (v.locked_at IS NULL OR v.locked_at < now() - interval '30 minutes')\n    AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.subject_type = 'video' AND s.subject_id = v.id AND s.model = $1 AND s.input_sha256 = encode(digest(v.transcript, 'sha256'), 'hex'))\n  ORDER BY v.published_at ASC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE videos v SET locked_at = now(), locked_by = 'wf-summarize' FROM candidate c WHERE v.id = c.id\nRETURNING v.id AS subject_id, 'video'::text AS subject_type, encode(digest(v.transcript, 'sha256'), 'hex') AS input_sha256, v.title, v.transcript AS content, v.published_at;",
+        "options": { "queryReplacement": "={{ [$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'] }}" }
+      }
+    },
+    {
+      "id": "chunk-content",
+      "name": "Crear fragmentos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-500, 0],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const size = 12000;\nconst overlap = 600;\nconst output = [];\nfor (const item of $input.all()) {\n  const text = String(item.json.content || '').trim();\n  if (!text) continue;\n  const chunks = [];\n  for (let start = 0; start < text.length && chunks.length < 16; start += size - overlap) chunks.push(text.slice(start, start + size));\n  chunks.forEach((chunk, index) => output.push({ json: { ...item.json, content: undefined, chunk, chunk_index: index + 1, chunk_total: chunks.length } }));\n}\nreturn output;"
+      }
+    },
+    {
+      "id": "summarize-chunk",
+      "name": "Resumir fragmento",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-250, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+          { "name": "anthropic-version", "value": "2023-06-01" },
+          { "name": "content-type", "value": "application/json" }
+        ] },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5', max_tokens: 1400, temperature: 0, system: 'Eres analista legislativo colombiano. Resume únicamente lo afirmado en la fuente. No inventes votaciones, fechas, autores ni decisiones. Devuelve JSON válido sin markdown.', messages: [{ role: 'user', content: `Documento: ${$json.title}\\nFragmento ${$json.chunk_index}/${$json.chunk_total}.\\nDevuelve {\\\"tl_dr\\\":string,\\\"temas\\\":string[],\\\"decisiones\\\":string[],\\\"votaciones\\\":string[],\\\"proyectos_mencionados\\\":string[],\\\"citaciones\\\":string[],\\\"personas\\\":string[]}. Usa arreglos vacíos si no hay evidencia.\\n\\n${$json.chunk}` }] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "parse-partial",
+      "name": "Validar resumen parcial",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [0, 0],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const base = $('Crear fragmentos').item.json;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nlet partial;\ntry { partial = JSON.parse(raw); } catch { throw new Error(`Claude devolvió JSON inválido: ${raw.slice(0, 200)}`); }\nreturn { json: { ...base, chunk: undefined, partial, token_count: Number($json.usage?.input_tokens || 0) + Number($json.usage?.output_tokens || 0) } };"
+      }
+    },
+    {
+      "id": "group-partials",
+      "name": "Agrupar fragmentos",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [240, 0],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const groups = new Map();\nfor (const item of $input.all()) {\n  const key = `${item.json.subject_type}:${item.json.subject_id}`;\n  const current = groups.get(key) || { ...item.json, partials: [], token_count: 0 };\n  current.partials.push(item.json.partial);\n  current.token_count += item.json.token_count || 0;\n  delete current.partial; delete current.chunk_index; delete current.chunk_total;\n  groups.set(key, current);\n}\nreturn [...groups.values()].map(json => ({ json }));"
+      }
+    },
+    {
+      "id": "reduce-summary",
+      "name": "Consolidar resumen",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [480, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+          { "name": "anthropic-version", "value": "2023-06-01" },
+          { "name": "content-type", "value": "application/json" }
+        ] },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5', max_tokens: 1800, temperature: 0, system: 'Eres editor legislativo. Consolida sin añadir hechos. Devuelve solamente JSON válido.', messages: [{ role: 'user', content: `Título: ${$json.title}\\nCombina estos resúmenes parciales, elimina duplicados y devuelve {\\\"tl_dr\\\":string,\\\"temas\\\":string[],\\\"decisiones\\\":string[],\\\"votaciones\\\":string[],\\\"proyectos_mencionados\\\":string[],\\\"citaciones\\\":string[],\\\"personas\\\":string[]}.\\n${JSON.stringify($json.partials)}` }] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "parse-final",
+      "name": "Preparar guardado",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 0],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const base = $('Agrupar fragmentos').item.json;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nlet summary;\ntry { summary = JSON.parse(raw); } catch { throw new Error(`JSON final inválido: ${raw.slice(0, 200)}`); }\nconst bullets = [...(summary.temas || []), ...(summary.decisiones || [])];\nconst entities = { votaciones: summary.votaciones || [], proyectos_mencionados: summary.proyectos_mencionados || [], citaciones: summary.citaciones || [], personas: summary.personas || [] };\nreturn { json: { ...base, partials: undefined, tl_dr: summary.tl_dr, bullets, entities, token_count: base.token_count + Number($json.usage?.input_tokens || 0) + Number($json.usage?.output_tokens || 0), model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5' } };"
+      }
+    },
+    {
+      "id": "save-summary",
+      "name": "Guardar resumen idempotente",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [960, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO summaries (subject_type, subject_id, input_sha256, model, tl_dr, bullets, entities, token_count)\nVALUES ($1, $2::uuid, $3, $4, $5, $6::jsonb, $7::jsonb, $8::int)\nON CONFLICT (subject_type, subject_id, model, input_sha256) DO NOTHING;\nUPDATE documents SET status = 'summarized', locked_at = NULL, locked_by = NULL WHERE $1 = 'document' AND id = $2::uuid;\nUPDATE videos SET status = 'summarized', locked_at = NULL, locked_by = NULL WHERE $1 = 'video' AND id = $2::uuid;\nSELECT $2::uuid AS subject_id, $1::text AS subject_type;",
+        "options": { "queryReplacement": "={{ [$json.subject_type, $json.subject_id, $json.input_sha256, $json.model, $json.tl_dr, JSON.stringify($json.bullets), JSON.stringify($json.entities), $json.token_count] }}" }
+      }
+    }
+  ],
+  "connections": {
+    "Cada 5 minutos": { "main": [[{ "node": "Reclamar documento extraído", "type": "main", "index": 0 }, { "node": "Reclamar video transcrito", "type": "main", "index": 0 }]] },
+    "Reclamar documento extraído": { "main": [[{ "node": "Crear fragmentos", "type": "main", "index": 0 }]] },
+    "Reclamar video transcrito": { "main": [[{ "node": "Crear fragmentos", "type": "main", "index": 0 }]] },
+    "Crear fragmentos": { "main": [[{ "node": "Resumir fragmento", "type": "main", "index": 0 }]] },
+    "Resumir fragmento": { "main": [[{ "node": "Validar resumen parcial", "type": "main", "index": 0 }]] },
+    "Validar resumen parcial": { "main": [[{ "node": "Agrupar fragmentos", "type": "main", "index": 0 }]] },
+    "Agrupar fragmentos": { "main": [[{ "node": "Consolidar resumen", "type": "main", "index": 0 }]] },
+    "Consolidar resumen": { "main": [[{ "node": "Preparar guardado", "type": "main", "index": 0 }]] },
+    "Preparar guardado": { "main": [[{ "node": "Guardar resumen idempotente", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
+  "active": false,
+  "versionId": "e8245b93-530c-4202-98f4-5ce740ff6736",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

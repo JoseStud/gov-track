@@ -1,0 +1,204 @@
+# Remediation plan — agentic workloads
+
+**Created 2026-09-20.** Companion to [open-issues.md](open-issues.md). Scope is the
+unattended, model-driven half of the pipeline: `wf-extract`, `wf-summarize`,
+`wf-digest`, and the extractor sidecar.
+
+## Why these and not the other twenty-odd
+
+The pipeline treats a model call like an HTTP call. It is not one. Four properties are
+unhandled everywhere they appear:
+
+| Property of model work | What the pipeline assumes | Issues it causes |
+|---|---|---|
+| Output is non-deterministic and can be malformed | Every response parses | CW-01, CW-32, CW-33 |
+| Every attempt costs money | Retries are free | CW-01, CW-06, CW-34 |
+| Every attempt can consume unbounded CPU/wall time | Work finishes or times out | CW-13, CW-25 |
+| Failures are silent unless surfaced | Errors reach an operator | CW-01, CW-33 |
+
+Everything below is one of those four. Issues outside that set — search, timezones,
+caching, SSRF — are left in `open-issues.md`.
+
+Three issues in this plan are new and not yet in `open-issues.md`; they were found while
+checking how the model steps handle their own output. They are marked **NEW** and are
+code-reading, not measurement, unlike the `▸ Measured` findings in Appendix C there.
+
+---
+
+## Ordering constraint
+
+**CW-06's fix is actively harmful before CW-01's lands.** Raising the claim batch from
+`LIMIT 1` to `LIMIT 10` multiplies the throughput of a pipeline that currently retries
+poison pills forever. Ten times the throughput is ten times the burn. Phase 4 must come
+last, and the phases are numbered in dependency order, not severity order.
+
+---
+
+## Phase 0 — Preconditions and one-liners
+
+- [ ] **0.1 — `git init`** (CW-10). Phases 1–2 rewrite seven workflow JSON files with no
+      undo. `.gitignore` already excludes `.env`, `node_modules/`, `postgres-data/`.
+- [ ] **0.2 — `requests==2.32.3` → `services/extractor/requirements.txt`** (CW-24).
+      `faster-whisper==1.1.1` imports `requests` without declaring it, and relied on
+      `huggingface-hub` to supply it; `huggingface_hub` 1.x dropped `requests` for
+      `httpx`. Whisper is 100% broken in the shipped image without this line. Verified
+      by container-local install during the Appendix C testing; that install was
+      reverted by the rebuild.
+- [ ] **0.3 — `retryOnFail` on the five model/sidecar HTTP nodes.** No schema change.
+      Today a single 429 or 529 kills the execution mid map/reduce and discards every
+      paid call made so far in it.
+
+      | Workflow | Node |
+      |---|---|
+      | `wf-extract` | `Descargar PDF`, `OCR sidecar`, `Clasificar título económico` |
+      | `wf-summarize` | `Resumir fragmento`, `Consolidar resumen` |
+      | `wf-digest` | `Redactar digest` |
+      | `wf-ingest-video` | `Obtener transcripción` |
+
+**Explicitly deferred: CW-21 (model identifiers).** The model string is part of the
+`summaries` uniqueness key `(subject_type, subject_id, model, input_sha256)`, so moving
+to `claude-sonnet-5` re-summarizes the entire archive at full cost. That is a budgeted
+decision for the operator, not a cleanup, and it should happen only once the cost
+controls in Phases 2 and 4 exist. Left untouched by this plan on purpose.
+
+---
+
+## Phase 1 — Make failure a first-class state
+
+CW-01 and CW-02. The keystone: nearly everything downstream depends on a row being able
+to stop being retried.
+
+- [ ] **1.1 — `db/migrations/002_failure_tracking.sql`.** `attempts` and
+      `last_failed_at` on `documents` and `videos`; partial indexes so claim queries
+      stay cheap as the failed set grows; a `pipeline_failures` view for operators.
+- [ ] **1.2 — Count the attempt on claim, not on success.** A crashed execution never
+      reaches a success handler, so incrementing there means a crash loop is free. All
+      four claim queries: `wf-extract`, both claims in `wf-summarize`, `wf-bills`.
+      Adds an `attempts < 3` guard and returns `attempts` so the error handler knows
+      whether this was the last try.
+- [ ] **1.3 — A `Registrar fallo` node per workflow**, wired to the error output of
+      every fallible node. Writes `error_message`, sets `last_failed_at`, releases the
+      lease, and transitions to `status = 'failed'` at `attempts >= 3`.
+- [ ] **1.4 — Exclude `status = 'failed'` from every claim query.**
+- [ ] **1.5 — Surface it.** Backlog and failure counts in the homepage source panel.
+      A queue that grows without bound is currently invisible; so is a poison pill.
+
+---
+
+## Phase 2 — Handle the model's non-determinism
+
+Where the real work is. All three are new findings.
+
+### 2.1 — Check `stop_reason` **(NEW — CW-32)**
+
+`stop_reason` appears nowhere in any workflow. Four nodes ask for JSON under a token
+ceiling and parse the result with a bare `JSON.parse`:
+
+| Node | `max_tokens` |
+|---|---|
+| `wf-summarize` → `Resumir fragmento` | 1400 |
+| `wf-summarize` → `Consolidar resumen` | 1800 |
+| `wf-digest` → `Redactar digest` | 900 |
+| `wf-extract` → `Clasificar título económico` | 40 |
+
+When the model hits the ceiling the JSON is truncated, `JSON.parse` throws
+`Claude devolvió JSON inválido`, and under CW-01 the row retries forever. The diagnostic
+is worse than the bug: the error logs `raw.slice(0, 200)` — the **first** 200 characters,
+which in a truncation are always perfectly well-formed. The operator sees valid JSON in
+an "invalid JSON" error.
+
+- [ ] Treat `stop_reason === "max_tokens"` as its own failure class with a distinct
+      message, separate from a genuine parse failure.
+- [ ] Log the tail of the response, not the head, on parse failure.
+
+*Untested.* Whether truncation actually fires at 1400 tokens on dense legislative chunks
+is unknown. The cheap test is to record `stop_reason` and count over a week.
+
+### 2.2 — Stop the classifier failing closed **(NEW — CW-33)**
+
+`wf-extract` → `Aplicar clasificación`:
+
+```js
+const docType = allowed.find(value => raw.includes(value)) || 'irrelevant';
+```
+
+`wf-summarize` claims with `d.doc_type <> 'irrelevant'`. So any classifier hiccup — an
+empty response, a chatty preamble, a refusal, a timeout that `retryOnFail` exhausts —
+resolves to `irrelevant` and **permanently removes the document from the archive**, with
+no error, no retry, and no way to find it again. This is the only defect in the plan that
+silently destroys content rather than costing money.
+
+Two further problems in the same line:
+
+- `raw` is lowercased but never unaccented. A returned `resolución` does not contain
+  `resolucion`, so it falls into the black hole.
+- `find` + `includes` returns the *first array element* appearing anywhere in the
+  response. `"una agenda o acta"` classifies as `agenda`, because `agenda` is earlier in
+  the array — not because it matched better.
+
+- [ ] Unparseable → `null` and throw, so it becomes a Phase 1 failure record.
+      `irrelevant` must mean the model said irrelevant, never that the model failed.
+- [ ] Normalize accents before matching; match the whole response, not a substring.
+- [ ] Give the classifier a system prompt constraining it to a bare label.
+
+### 2.3 — Persist map-step partials **(NEW — CW-34)**
+
+`summaries` holds one row per subject, written only after the reduce step succeeds. The
+map results live in n8n execution memory and nowhere else. A failure at chunk 16 of 16
+discards all sixteen paid calls — and under CW-01 the row is reclaimed 30 minutes later
+and all sixteen are paid again, forever.
+
+- [ ] New table `summary_chunks`, unique on
+      `(subject_type, subject_id, input_sha256, model, chunk_index)`.
+- [ ] Insert each partial as soon as it validates.
+- [ ] `Crear fragmentos` skips chunk indices already stored, so a retry resumes rather
+      than restarts.
+- [ ] Delete the chunk set once the consolidated summary is saved.
+
+Keying on `input_sha256` and `model` means a content change or a model change correctly
+invalidates the cache — the same invariant `summaries` already uses.
+
+---
+
+## Phase 3 — Bound the expensive work
+
+- [ ] **3.1 — CW-25: move Whisper into a subprocess.** The `asyncio.wait_for` fix
+      sketched in Appendix A is a trap: it returns an error to the caller but does not
+      stop the thread. Measured, the CPU kept burning for 317s after the client
+      disconnected, with memory still growing and zero log output. `asyncio.to_thread`
+      runs on a `ThreadPoolExecutor` and is uncancellable by construction. Only running
+      the model in a child process — via the existing `_run()` helper, which already
+      does `process.kill()` on timeout — actually reclaims the CPU.
+- [ ] **3.2 — CW-13: concurrency limit on the sidecar.** A semaphore around the OCR and
+      transcription paths; return 429 when saturated rather than queueing unboundedly.
+      Measured cost of one Whisper run: ~389% CPU, 1.36 GiB, 0.23x realtime.
+- [ ] **3.3 — CW-31: `force_whisper` on `/transcript`**, mirroring `/pdf-text`'s
+      `force_ocr`. Currently there is no way to re-transcribe a video with poor
+      auto-captions, and every transcript in the archive is machine-generated (measured:
+      0% manual captions across 60 videos). Also unblocks the warm-cache benchmark that
+      Appendix C could not obtain.
+
+**Not doing: CW-03's ceiling.** Video is a confirmed near-miss — 0 of 60 exceed the
+192k-char cap, ceiling ~277 minutes of speech. The document path is the unmeasured risk
+and the entire reason the cap exists. An OCR'd 400-page acta answers it; changing the
+number without that measurement is guessing. Left open.
+
+---
+
+## Phase 4 — Throughput
+
+- [ ] **4.1 — CW-06: raise the claim batch** from `LIMIT 1` to `LIMIT 10`.
+      `FOR UPDATE SKIP LOCKED` is already in every claim query and is pointless at
+      `LIMIT 1` — with a single worker there is never contention to skip. The correct
+      primitive is present and unused.
+- [ ] **4.2 — Flip claim ordering to `DESC`.** All three processing workflows drain
+      oldest-first while the homepage renders newest-first, so under any backlog the
+      view the product is built around is the last to fill.
+
+Last on purpose. See [Ordering constraint](#ordering-constraint).
+
+---
+
+## Status
+
+Filled in as the phases land. See the bottom of this file after application.

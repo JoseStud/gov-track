@@ -1,0 +1,45 @@
+const dateFormatter = new Intl.DateTimeFormat("es-CO", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+  timeZone: "America/Bogota",
+});
+
+export function formatDate(value: string | Date | null): string {
+  if (!value) return "Sin fecha";
+  return dateFormatter.format(new Date(value)).replaceAll(".", "");
+}
+
+export function formatRelative(value: string | null): string {
+  if (!value) return "Sin ingestión registrada";
+  const difference = Date.now() - new Date(value).getTime();
+  const minutes = Math.max(0, Math.round(difference / 60_000));
+  if (minutes < 60) return `Hace ${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  if (hours < 24) return `Hace ${hours} h`;
+  return formatDate(value);
+}
+
+export function labelDocType(value: string | null): string {
+  const labels: Record<string, string> = {
+    agenda: "Orden del día",
+    acta: "Acta",
+    bill: "Proyecto",
+    ponencia: "Ponencia",
+    acuerdo: "Acuerdo",
+    ordenanza: "Ordenanza",
+    resolucion: "Resolución",
+    irrelevant: "Otro",
+  };
+  return value ? labels[value] ?? value : "Documento";
+}
+
+export function abbreviateBody(slug: string): string {
+  return {
+    camara: "CAM",
+    senado: "SEN",
+    "asamblea-bolivar": "ADB",
+    "concejo-cartagena": "CDC",
+  }[slug] ?? slug.slice(0, 3).toUpperCase();
+}
+

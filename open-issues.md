@@ -1,0 +1,1762 @@
+# Open issues
+
+Architectural review of Congreso Watch, 2026-09-20. Findings from a full read of the
+schema, the extractor sidecar, all seven n8n workflows, the web layer, and the wiki.
+
+Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
+evidence that produced it and a concrete fix. Nothing here has been applied.
+
+**Summary of counts:** 11 critical · 4 structural · 4 security · 12 minor.
+
+**Empirical validation, 2026-09-20.** CW-02, CW-03 and CW-13 were re-tested against the
+running stack and live YouTube sources; CW-24 through CW-31 were discovered by that
+testing. Measured results, methodology and raw numbers are in
+[Appendix C](#appendix-c--empirical-validation-2026-09-20). Findings marked
+**▸ Measured** carry evidence rather than code reading; two of them revise the original
+severity *downward*.
+
+---
+
+## Table of contents
+
+- [Critical](#critical)
+  - [CW-01 — No failure path anywhere in the pipeline](#cw-01--no-failure-path-anywhere-in-the-pipeline)
+  - [CW-02 — Videos get exactly one transcription attempt, ever](#cw-02--videos-get-exactly-one-transcription-attempt-ever)
+  - [CW-03 — Long documents are silently truncated at 192k chars](#cw-03--long-documents-are-silently-truncated-at-192k-chars)
+  - [CW-04 — The dedupe branch creates permanently blank ghost rows](#cw-04--the-dedupe-branch-creates-permanently-blank-ghost-rows)
+  - [CW-05 — WordPress cursor mixes `date` and `modified`, skipping documents](#cw-05--wordpress-cursor-mixes-date-and-modified-skipping-documents)
+  - [CW-06 — Pipeline throughput is capped far below ingest rate](#cw-06--pipeline-throughput-is-capped-far-below-ingest-rate)
+  - [CW-07 — Stored tsvector is recomputed on every row UPDATE](#cw-07--stored-tsvector-is-recomputed-on-every-row-update)
+  - [CW-24 — The Whisper fallback is broken in the shipped image](#cw-24--the-whisper-fallback-is-broken-in-the-shipped-image) ▸
+  - [CW-25 — Aborted transcriptions orphan uncancellable threads](#cw-25--aborted-transcriptions-orphan-uncancellable-threads) ▸
+  - [CW-26 — Channel→body attribution is impossible as designed](#cw-26--channelbody-attribution-is-impossible-as-designed) ▸
+  - [CW-27 — Video ingest has no cursor, so outages lose videos permanently](#cw-27--video-ingest-has-no-cursor-so-outages-lose-videos-permanently)
+- [Structural](#structural)
+- [Security](#security)
+- [Minor](#minor)
+  - [CW-28 — No relevance filter on video](#cw-28--no-relevance-filter-on-video) ▸
+  - [CW-29 — The Asamblea de Bolívar channel is empty](#cw-29--the-asamblea-de-bolívar-channel-is-empty) ▸
+  - [CW-30 — Every caption track is downloaded twice](#cw-30--every-caption-track-is-downloaded-twice) ▸
+  - [CW-31 — No way to force or redo a transcription](#cw-31--no-way-to-force-or-redo-a-transcription)
+- [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
+- [Appendix B — What is working well](#appendix-b--what-is-working-well)
+- [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
+
+---
+
+## Critical
+
+### CW-01 — No failure path anywhere in the pipeline
+
+**Severity:** critical · **Area:** all workflows, schema
+
+`document_status` declares a `'failed'` value (`db/migrations/001_init.sql:32`).
+`documents.error_message`, `videos.error_message` and `ingestion_runs.error_message`
+all exist (lines 95, 144, 235). **Nothing in the system ever writes any of them.**
+
+Verification:
+
+```
+$ grep -ro "error_message" n8n/workflows/ | sort | uniq -c
+      1 n8n/workflows/wf-extract.json:error_message
+
+$ grep -o '"onError":"[^"]*"\|"retryOnFail":[a-z]*\|"alwaysOutputData":[a-z]*' n8n/workflows/*.json
+      (no output)
+```
+
+The single `error_message` occurrence is `error_message = NULL` in the *success*
+branch of `Guardar extracción`. No node in any of the seven workflows sets
+`retryOnFail`, `onError`, or `alwaysOutputData`.
+
+**Consequence.** When `Validar resumen parcial` throws
+`Claude devolvió JSON inválido`, the n8n execution dies mid-flight. The row keeps
+`locked_at` set. Thirty minutes later the lease expires, the claim query picks the
+same row up again, and the same failure repeats — forever. There is no attempt
+counter, no dead-letter state, no operator visibility. A PDF that reliably breaks
+`ocrmypdf`, or a document that reliably yields unparseable JSON, becomes a permanent
+poison pill that re-bills the Anthropic API every 30 minutes indefinitely.
+
+The same applies to `wf-extract` (20-minute lease) and `wf-bills` (20-minute lease).
+
+`wiki/Quality-Attributes.md` claims *"OCR/model timeout → claimed row retains error
+and expires"*. The row retains no error. The wiki documents behaviour the code does
+not have.
+
+**Fix.** See [Appendix A](#appendix-a--failure-path-patch) for the full patch. In
+outline:
+
+1. Add `attempts integer NOT NULL DEFAULT 0` to `documents` and `videos`.
+2. Increment `attempts` in the claim query, not on success.
+3. Add a terminal transition to `status = 'failed'` once `attempts >= 3`.
+4. Give every fallible node an error output that writes `error_message` and releases
+   the lease.
+5. Exclude `status = 'failed'` from all claim queries, and surface the count in the
+   web `source-panel`.
+
+---
+
+### CW-02 — Videos get exactly one transcription attempt, ever
+
+**Severity:** critical · **Area:** `n8n/workflows/wf-ingest-video.json`
+
+The workflow is an unbranched straight line:
+
+```
+Cada hora · videos → Configurar feeds → Separar feeds → Descargar YouTube RSS
+  → Interpretar entradas RSS → Insertar videos nuevos → Obtener transcripción
+  → Guardar transcripción
+```
+
+`Insertar videos nuevos` is:
+
+```sql
+INSERT INTO videos (...) VALUES (...)
+ON CONFLICT (platform, external_id) DO NOTHING
+RETURNING id, body_id, title, source_url;
+```
+
+On the first run a new video returns a row and flows into `Obtener transcripción`.
+On every subsequent run the conflict fires, `DO NOTHING` returns zero rows, and the
+transcribe node receives no input.
+
+Nothing else in the system ever claims `videos WHERE status = 'new'`.
+`wf-summarize`'s `Reclamar video transcrito` filters on `v.status = 'extracted' AND
+v.transcript IS NOT NULL`. So a video whose transcription fails is orphaned
+permanently, with no record of why.
+
+One yt-dlp hiccup, one 30-minute Whisper timeout, one transient 429 from YouTube, and
+that session's video is lost from the archive with a green status light.
+
+This is asymmetric with the document path, which at least has a lease and a retry.
+
+**Secondary problem.** Transcription runs *inline and sequentially* inside the hourly
+ingest, with `"timeout": 1800000` (30 minutes) per item. Ten new videos in one hour
+means up to five hours of Whisper in a single execution, blocking the next scheduled
+run.
+
+**Fix.** Split transcription into its own claim-based workflow, mirroring
+`wf-extract`:
+
+```sql
+WITH candidate AS (
+  SELECT id FROM videos
+  WHERE status = 'new' AND attempts < 3
+    AND (locked_at IS NULL OR locked_at < now() - interval '45 minutes')
+  ORDER BY published_at DESC NULLS LAST
+  FOR UPDATE SKIP LOCKED LIMIT 1
+)
+UPDATE videos v SET locked_at = now(), locked_by = 'wf-transcribe', attempts = v.attempts + 1
+FROM candidate c WHERE v.id = c.id
+RETURNING v.id, v.source_url, v.title;
+```
+
+`wf-ingest-video` then only discovers and inserts; it never calls the sidecar.
+
+**▸ Measured 2026-09-20 — severity raised.** Testing confirmed the fire-once behaviour
+*and* found that the path it fires into is broken in every case that reaches it:
+
+- The caption path succeeds **96.7%** of the time (58/60 sampled videos), so most videos
+  never need Whisper — see [Appendix C](#appendix-c--empirical-validation-2026-09-20).
+- For the remaining ~3%, the Whisper fallback **fails 100% of the time** on a missing
+  dependency ([CW-24](#cw-24--the-whisper-fallback-is-broken-in-the-shipped-image)).
+- The two caption misses in the sample were not random: one was a **249-minute** session.
+  Misses skew toward exactly the videos most expensive to fall back on.
+- Even with CW-24 fixed, a 249-minute video needs ~57 min at the measured 0.23x realtime,
+  against n8n's 30-minute timeout — it can never complete
+  ([CW-25](#cw-25--aborted-transcriptions-orphan-uncancellable-threads)).
+
+So for long caption-less videos the current system has no succeeding path at all, and
+CW-01's missing failure state means the loss is silent. The claim-based rework above is
+necessary but not sufficient; CW-24 and CW-25 must land with it.
+
+---
+
+### CW-03 — Long documents are silently truncated at 192k chars
+
+**Severity:** critical · **Area:** `n8n/workflows/wf-summarize.json`, node `Crear fragmentos`
+
+```js
+const size = 12000;
+const overlap = 600;
+for (let start = 0; start < text.length && chunks.length < 16; start += size - overlap)
+  chunks.push(text.slice(start, start + size));
+```
+
+16 chunks × 12,000 characters is a hard ceiling of **192,000 characters**. Anything
+past that is discarded without a trace: no metadata flag, no `page_count` comparison,
+no warning in the UI, no row in any table recording that it happened.
+
+A 400-page acta — precisely the kind of document that most needs summarizing — has its
+tail silently dropped. The reader sees a confident summary with no indication it covers
+two-thirds of the record.
+
+This directly contradicts the product's stated premise. `README.md` and
+`wiki/Quality-Attributes.md` both lead on provenance and fidelity; the system already
+discloses `ocr_used` for exactly this reason. Truncation is a larger fidelity
+compromise than OCR and is disclosed nowhere.
+
+**▸ Measured 2026-09-20 — severity revised DOWN for video.** The original text implied
+video transcripts routinely truncate. They do not, today. Across 60 sampled videos
+(53 hours of material, longest 250 min):
+
+| metric | measured |
+|---|---|
+| speech density | ~693 chars/min |
+| implied ceiling | ~277 min of continuous speech |
+| longest transcript observed | 148,934 chars (14 of 16 chunks, a 215-min session) |
+| videos exceeding the ceiling | **0 / 60** |
+
+The headroom is real but thin — a 4.6-hour plenary truncates, and Colombian sessions do
+run that long. Treat this as a latent defect for video rather than an active one.
+
+**The document path is untested and remains the live risk.** An OCR'd 400-page acta
+plausibly exceeds 192k chars where a 3.5-hour video does not, because OCR text carries
+headers, footers, line noise and page furniture that speech does not. Nothing in this
+round measured a real scanned acta; that check is still outstanding.
+
+**Fix.**
+
+1. In `Crear fragmentos`, detect the overflow and carry it forward:
+
+```js
+const MAX_CHUNKS = 16;
+const needed = Math.ceil(text.length / (size - overlap));
+const truncated = needed > MAX_CHUNKS;
+// ...
+output.push({ json: { ...item.json, chunk, chunk_index: index + 1,
+                      chunk_total: chunks.length, truncated,
+                      chars_total: text.length,
+                      chars_covered: Math.min(text.length, MAX_CHUNKS * size) } });
+```
+
+2. In `Preparar guardado`, write it into the summary row. `summaries` has no spare
+   column, so either add `metadata jsonb` to `summaries` or write into
+   `documents.metadata`:
+
+```sql
+UPDATE documents
+SET metadata = metadata || jsonb_build_object(
+  'summary_truncated', $9::boolean,
+  'summary_chars_covered', $10::int)
+WHERE $1 = 'document' AND id = $2::uuid;
+```
+
+3. Surface it in the UI next to the existing AI disclaimer in
+   `web/app/sesion/[id]/page.tsx` and `web/components/ActivityRow.tsx`.
+
+A second option — raise the ceiling and do a real hierarchical reduce — is the better
+long-term answer, but the disclosure is the part that cannot wait.
+
+---
+
+### CW-04 — The dedupe branch creates permanently blank ghost rows
+
+**Severity:** critical · **Area:** `n8n/workflows/wf-extract.json`, node `Guardar extracción`
+
+```sql
+WITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)
+UPDATE documents SET
+  sha256   = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,
+  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,
+  status   = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status
+                  ELSE 'extracted'::document_status END,
+  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate)
+                  THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate)))
+                  ELSE metadata END,
+  ...
+```
+
+The intent — avoid re-extracting and re-summarizing byte-identical content — is right.
+The implementation produces a row that is worse than either keeping or deleting it:
+
+| Property | Value | Consequence |
+|---|---|---|
+| `status` | `'summarized'` | passes the homepage filter `status IN ('extracted','summarized')` at `web/lib/db.ts:48` |
+| summary row | none exists for this `id` | the `LEFT JOIN LATERAL` yields `NULL`, so `tl_dr` is null |
+| UI render | `"Resumen en proceso."` | shown forever; it is not in process |
+| `raw_text` | `NULL` | `search_vector` degrades to title-only — effectively unsearchable |
+| `metadata.duplicate_of` | set correctly | **never read** — no occurrence anywhere in `web/` |
+
+So a duplicate becomes a permanent blank entry in the activity feed, unsearchable,
+with a working pointer to its twin that nothing follows.
+
+**Fix.** Treat a duplicate as a *redirect*, not a document. Two viable shapes:
+
+- **Preferred.** Add `canonical_document_id uuid REFERENCES documents(id)`. Exclude
+  `canonical_document_id IS NOT NULL` from every listing query. Have the detail route
+  308 to the canonical row. This preserves the fact that the source published the same
+  file twice — real provenance information worth keeping — without polluting the feed.
+
+- **Minimal.** Add a `'duplicate'` value to `document_status` and use it instead of
+  `'summarized'`. One line in the listing filters; no new column.
+
+Either way `metadata.duplicate_of` needs a reader or it should not be written.
+
+**Related race.** Two concurrent extracts of the same content both see no duplicate,
+both attempt to write the same `sha256`, and one violates `documents_sha256_unique`
+(`db/migrations/001_init.sql:106`). Currently masked by `LIMIT 1` claiming, so at most
+one extractor runs — but that is a coincidence of CW-06, not a guarantee. Fixing CW-06
+by raising the batch size exposes this. Handle it with `ON CONFLICT` or an advisory
+lock on the hash.
+
+---
+
+### CW-05 — WordPress cursor mixes `date` and `modified`, skipping documents
+
+**Severity:** critical · **Area:** `n8n/workflows/wf-ingest-wp.json`
+
+The fetch filters on WordPress's `after` parameter, which applies to **post date**:
+
+```
+mime_type = application/pdf
+after     = {{ new Date($json.last_seen_at).toISOString() }}
+orderby   = date
+order     = asc
+per_page  = 100
+```
+
+The cursor advances by **modified date**, in `Normalizar lote`:
+
+```js
+const newest = documents.reduce((best, d) =>
+  !best || new Date(d.modified_at || d.published_at) > new Date(best.modified_at || best.published_at)
+    ? d : best, null);
+// ...
+last_seen_at: newest?.modified_at || first.last_seen_at
+```
+
+These are different fields. One document published in March but re-uploaded today
+pushes `last_seen_at` forward to today. Every PDF published between the previous cursor
+value and now that did not appear in that response window is skipped — **permanently**.
+There is no re-scan, no gap detection, and `last_success_at` is still written, so the
+web `source-panel` shows the body as healthy.
+
+For an archive whose value proposition is completeness, an undetectable hole is the
+worst available failure mode.
+
+**Fix.** Pick one axis and use it on both sides.
+
+- **Option A (recommended).** Filter on `modified_after` and advance by `modified_gmt`.
+  Catches edits to previously-ingested files as well, which the `ON CONFLICT DO UPDATE`
+  branch is already written to handle.
+
+  ```
+  modified_after = {{ new Date($json.last_seen_at).toISOString() }}
+  orderby        = modified
+  order          = asc
+  ```
+
+- **Option B.** Keep `after`/`date` and advance strictly by `published_at`:
+
+  ```js
+  last_seen_at: newest?.published_at || first.last_seen_at
+  ```
+
+Either way, subtract a safety margin from the cursor on write (`last_seen_at - interval
+'6 hours'`) to absorb clock skew and late indexing. The unique constraint on
+`(body_id, source, source_id)` makes re-reading free.
+
+**Also add a gap probe.** A weekly job that requests a wide window and compares
+`source_id` counts against what is stored would turn a silent hole into an alert.
+
+---
+
+### CW-06 — Pipeline throughput is capped far below ingest rate
+
+**Severity:** critical · **Area:** `wf-extract`, `wf-summarize`, `wf-bills`
+
+Every processing workflow claims exactly one row per tick:
+
+| Workflow | Schedule | Batch | Ceiling | LLM calls per item |
+|---|---|---|---|---|
+| `wf-extract` | every 2 min | `LIMIT 1` | 30/hr | 0–1 (classifier) |
+| `wf-summarize` | every 5 min | `LIMIT 1` | 12/hr | *n*+1 (map + reduce) |
+| `wf-bills` | every 10 min | `LIMIT 1` | 6/hr | 0 |
+
+Ingest is hourly across four bodies, plus the Socrata backfill, plus a real legislative
+day. Twelve summaries per hour will not keep up. The queue grows monotonically.
+
+Worse, all three claims are `ORDER BY published_at ASC` — oldest first. The homepage
+renders newest first (`ORDER BY d.published_at DESC` at `web/lib/db.ts`). Under any
+backlog the drain order is exactly inverted from the display order, so the view the
+product is built around is the last to fill.
+
+`LIMIT 1` also makes the `FOR UPDATE SKIP LOCKED` pointless: with a single worker there
+is never contention to skip. The correct primitive is present and unused.
+
+**Fix.**
+
+1. Raise the claim batch to 5–10 rows and let n8n's item loop fan out:
+
+```sql
+WITH candidate AS (
+  SELECT id FROM documents
+  WHERE status = 'new' AND attempts < 3
+    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')
+  ORDER BY published_at DESC NULLS LAST, created_at DESC
+  FOR UPDATE SKIP LOCKED LIMIT 10          -- was 1
+)
+UPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1
+FROM candidate c WHERE d.id = c.id
+RETURNING d.id, d.title, d.file_url, d.body_id, d.source_url;
+```
+
+2. Flip the claim order to `DESC` so recency drains first, which is what the product
+   displays. Keep a separate low-priority backfill workflow on `ASC` for history.
+
+3. Cap `wf-summarize` concurrency explicitly — it is the only stage with a real cost
+   and rate limit behind it. n8n's per-workflow concurrency setting, or a semaphore
+   row, is sufficient.
+
+4. Add a backlog gauge: `SELECT status, count(*) FROM documents GROUP BY status`,
+   surfaced next to the source panel. Without it, a growing queue is invisible.
+
+---
+
+### CW-07 — Stored tsvector is recomputed on every row UPDATE
+
+**Severity:** critical (performance) · **Area:** `db/migrations/001_init.sql:101`
+
+```sql
+search_vector tsvector GENERATED ALWAYS AS (
+  setweight(to_tsvector('public.spanish_unaccent', coalesce(title, '')), 'A') ||
+  setweight(to_tsvector('public.spanish_unaccent', coalesce(raw_text, '')), 'B')
+) STORED
+```
+
+On PostgreSQL 16 (`postgres:16-alpine` per `docker-compose.yml`), stored generated
+columns are recomputed on **any** UPDATE to the row, regardless of whether the input
+columns changed. There is no dependency-tracking optimization in this version.
+
+Every lease acquisition therefore re-tokenizes the document's entire OCR text:
+
+```sql
+-- wf-summarize, every 5 minutes, on a row whose raw_text is fully populated
+UPDATE documents d SET locked_at = now(), locked_by = 'wf-summarize' ...
+
+-- wf-bills, every 10 minutes, status='summarized' so raw_text is present
+UPDATE documents d SET locked_at = now(), locked_by = 'wf-bills' ...
+
+-- wf-summarize save path
+UPDATE documents SET status = 'summarized', locked_at = NULL, locked_by = NULL ...
+```
+
+For a 500-page scanned acta that is megabytes of text re-tokenized and the GIN index
+entry rewritten, several times per document, purely to stamp a timestamp. It also
+generates avoidable WAL and table bloat.
+
+`wf-extract`'s claim is cheap by luck — `status = 'new'` rows have `raw_text IS NULL`.
+
+**Fix.** Any of these, in increasing order of effort and payoff:
+
+1. **Trigger instead of generated column.** Recompute only when `raw_text` or `title`
+   actually changed:
+
+```sql
+ALTER TABLE documents DROP COLUMN search_vector;
+ALTER TABLE documents ADD COLUMN search_vector tsvector;
+
+CREATE FUNCTION documents_refresh_search_vector() RETURNS trigger AS $$
+BEGIN
+  NEW.search_vector :=
+    setweight(to_tsvector('public.spanish_unaccent', coalesce(NEW.title, '')), 'A') ||
+    setweight(to_tsvector('public.spanish_unaccent', coalesce(NEW.raw_text, '')), 'B');
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+
+CREATE TRIGGER documents_search_vector_trg
+  BEFORE INSERT OR UPDATE OF title, raw_text ON documents
+  FOR EACH ROW EXECUTE FUNCTION documents_refresh_search_vector();
+```
+
+   Note this also fixes the hand-rolled `pg_attrdef` introspection block at
+   `db/migrations/001_init.sql:110-126`, which exists solely to rebuild this generated
+   column.
+
+2. **Move the lease off the fat row.** A `document_locks (document_id, locked_at,
+   locked_by, attempts)` table means claiming never touches `documents` at all. This is
+   the cleaner separation — queue state and record state are different concerns that
+   currently share a row.
+
+3. **Move `raw_text` and `search_vector` to a `document_text` side table.** The main
+   row becomes narrow and cheap for every listing query as well.
+
+---
+
+### CW-24 — The Whisper fallback is broken in the shipped image
+
+**Severity:** critical · **Area:** `services/extractor/requirements.txt`
+· **▸ Measured 2026-09-20**
+
+Every request that falls through to Whisper returns HTTP 500:
+
+```
+File "/app/app/main.py", line 168, in _whisper_model
+    from faster_whisper import WhisperModel
+  File ".../faster_whisper/utils.py", line 8, in <module>
+    import requests
+ModuleNotFoundError: No module named 'requests'
+```
+
+**Root cause — an undeclared dependency that used to arrive transitively.**
+
+- `faster-whisper==1.1.1` imports `requests` in `utils.py` but does **not** declare it.
+  Its declared deps are `ctranslate2`, `huggingface-hub>=0.13`, `tokenizers`,
+  `onnxruntime`, `av`, `tqdm` — no `requests`.
+- It relied on `huggingface-hub` to pull `requests` in transitively.
+- The constraint has **no upper bound**, so the image resolved `huggingface_hub 1.32.0`.
+- **huggingface_hub 1.x dropped `requests` in favour of `httpx`.**
+
+The dependency therefore vanished without a single line of project source or
+`requirements.txt` changing. Confirmed in the running container:
+
+```
+$ docker compose exec extractor pip list | grep -iE "requests|huggingface|faster"
+faster-whisper    1.1.1
+huggingface_hub   1.32.0
+(no requests)
+```
+
+**Why it went unnoticed.** The Whisper path is reached only for caption-less videos —
+~3% of traffic (CW-13 table) — and `wf-ingest-video` is disabled entirely, because all
+four `YOUTUBE_CHANNEL_*` variables in `.env.example` are blank. Combined with CW-01
+(no failure state) and CW-02 (fire-once), an affected video is orphaned silently with a
+green status light.
+
+**Fix.** One line:
+
+```diff
+  faster-whisper==1.1.1
++ requests==2.32.3          # undeclared dep of faster-whisper 1.1.1 via utils.py
+```
+
+Verified: installing `requests` into the running container made the import succeed and a
+full transcription complete (see [Appendix C](#appendix-c--empirical-validation-2026-09-20)).
+Pinning `huggingface-hub<1.0` instead also works, but keeps the latent trap.
+
+**The deeper problem is reproducibility.** Direct dependencies are pinned exactly while
+the transitive set floats, so `docker compose build` from identical source produces
+different environments on different days — silently, and only for a code path that runs
+3% of the time. This needs a lockfile:
+
+```bash
+pip install uv && uv pip compile requirements.in -o requirements.txt --generate-hashes
+```
+
+Add a smoke test that imports the heavy optional paths at build time, so the image fails
+to build rather than failing in production:
+
+```dockerfile
+RUN python -c "from faster_whisper import WhisperModel; import pypdf, yt_dlp"
+```
+
+---
+
+### CW-25 — Aborted transcriptions orphan uncancellable threads
+
+**Severity:** critical · **Area:** `services/extractor/app/main.py:184`
+· **▸ Measured 2026-09-20**
+
+`_transcribe_audio` is the only long-running operation in the sidecar with **no timeout
+and no cancellation path**, in contrast to `_run` directly above it:
+
+```python
+async def _run(*args, timeout: int = 900):
+    ...
+    except TimeoutError:
+        process.kill()          # subprocess: bounded and killable
+
+async def _transcribe_audio(path, language):
+    ...
+    return await asyncio.to_thread(run_model)    # thread: neither
+```
+
+`asyncio.to_thread` dispatches to a `ThreadPoolExecutor`. Cancelling the awaiting
+coroutine — which is exactly what a client disconnect does — abandons the future but
+cannot interrupt the thread. It runs to completion regardless.
+
+**Measured.** A transcription was started and the client aborted at 40 s, simulating
+n8n's 30-minute timeout:
+
+```
+baseline CPU      2.99%
+client gone       16:49:09
+  +12s            CPU=386.63%  MEM=1.190GiB
+  +36s            CPU=389.96%  MEM=1.189GiB
+  +72s            CPU=385.97%  MEM=1.361GiB
+returned to idle  16:54:26   -> 317s of orphaned work past the abort
+final             CPU=0.09%
+```
+
+The thread ran the **entire** job to completion (~357 s total, matching the 344 s
+standalone run) — it was not reaped or degraded, it simply finished and discarded the
+result. Memory *grew* while no client was attached.
+
+**It is also completely silent.** Grepping the extractor log for the abandoned request
+returned nothing: no error, no warning, no line at all. n8n records a timeout, the
+sidecar records nothing, and the CPU burn is untraceable to a request.
+
+**Why it compounds.** For a 249-minute caption-less session: n8n hangs up at 30 min, the
+thread keeps going ~27 min more, and CW-01's unbounded retry fires a *new* request on the
+next tick. Each retry adds ~3.9 cores and ~1.3 GiB of permanently-orphaned work. Three
+overlapping retries saturate a 12-thread host, with no concurrency cap (CW-13) and no
+container limit.
+
+**Fix.** Three independent changes, all small:
+
+```python
+# 1. Bound it. asyncio.wait_for alone does NOT stop the thread, so this must be
+#    paired with (2) — otherwise you return an error while the CPU keeps burning.
+text = await asyncio.wait_for(_transcribe_audio(...), timeout=1500)
+
+# 2. Run Whisper as a subprocess via _run(), which already kills on timeout.
+#    This is the only change that actually reclaims the CPU.
+await _run("python", "-m", "app.transcribe_worker", str(path), language, timeout=1500)
+
+# 3. Gate concurrency so retries cannot stack.
+_TRANSCRIBE_SEM = asyncio.Semaphore(int(os.getenv("MAX_CONCURRENT_TRANSCRIBE", "1")))
+```
+
+Add a duration pre-check that refuses work guaranteed to be abandoned — at the measured
+0.23x realtime against a 1500 s budget, anything over ~108 minutes of audio cannot
+finish, and should return 413 immediately rather than burning an hour to produce nothing:
+
+```python
+if (info.get("duration") or 0) * 0.25 > timeout_budget:
+    raise HTTPException(413, "Audio too long for the transcription budget")
+```
+
+---
+
+### CW-26 — Channel→body attribution is impossible as designed
+
+**Severity:** critical · **Area:** `n8n/workflows/wf-ingest-video.json`, node `Configurar feeds`
+· **▸ Measured 2026-09-20**
+
+The feed map assumes **one channel per body**:
+
+```js
+[ { body_id: '2e3f84bb-…', channel_id: $env.YOUTUBE_CHANNEL_CAMARA },
+  { body_id: '4b8ea427-…', channel_id: $env.YOUTUBE_CHANNEL_SENADO },
+  … ].filter(f => f.channel_id)
+```
+
+Every video from a feed is written with that feed's `body_id`. But the channel that
+actually carries national plenary sessions — **Canal Congreso Colombia**,
+`UCJfKMFp7dtO8mpHT56X0kJQ` — carries *both* national bodies:
+
+```
+9_IILEt6W1s | PLENARIA DEL SENADO DE LA REPÚBLICA - 16 DE SEPTIEMBRE DE 2026
+DL6lHbtaSbc | PLENARIA DE LA CÁMARA DE REPRESENTANTES - 16 DE SEPTIEMBRE DE 2026
+M8Bungfrkhs | COMISIÓN PRIMERA DE LA CÁMARA DE REPRESENTANTES - 16 de Septiembre de 2026
+```
+
+Same channel, same day, two different bodies. Whichever single `body_id` is configured,
+**every** video from that channel is filed under it — so half the national sessions would
+be attributed to the wrong legislative body. For an archive whose organising principle is
+"what did *this body* do", that is a correctness failure, not a cosmetic one.
+
+A further wrinkle: sessions live on the channel's **`/streams`** tab (they are live
+broadcasts), not `/videos`. The RSS feed the workflow uses does include them, so
+discovery works — but any future switch to `/videos` listing would silently miss every
+session.
+
+**Fix.** Attribution must come from the title, not the channel. Extend the feed config to
+carry a body *resolver* rather than a fixed id:
+
+```js
+const BODY = {
+  senado:  '4b8ea427-3af9-4989-8ae5-36e688871955',
+  camara:  '2e3f84bb-5dcc-47fa-af76-e90ad9e96ef1',
+};
+function resolveBody(title, fallbackBodyId) {
+  const t = title.normalize('NFD').replace(/[̀-ͯ]/g, '').toUpperCase();
+  if (/\bSENADO\b/.test(t)) return BODY.senado;
+  if (/\bCAMARA\b|\bREPRESENTANTES\b/.test(t)) return BODY.camara;
+  return fallbackBodyId;   // single-body channels keep working unchanged
+}
+```
+
+Videos that resolve to neither should be rejected rather than defaulted — see
+[CW-28](#cw-28--no-relevance-filter-on-video). Note this belongs in the sidecar per
+[CW-08](#cw-08--business-logic-is-trapped-in-json-string-literals), not in another
+JSON string literal.
+
+---
+
+### CW-27 — Video ingest has no cursor, so outages lose videos permanently
+
+**Severity:** critical · **Area:** `n8n/workflows/wf-ingest-video.json`
+
+The WordPress and Senado workflows both read and write `source_cursors`.
+`wf-ingest-video` touches it **not at all** — its only Postgres nodes are
+`Insertar videos nuevos` and `Guardar transcripción`. There is no cursor read, no cursor
+write, and no `last_success_at` for any video feed.
+
+Discovery is therefore bounded entirely by what YouTube's RSS endpoint returns:
+
+```
+https://www.youtube.com/feeds/videos.xml?channel_id=…   ->  15 most recent items, no pagination
+```
+
+Measured, Canal Congreso publishes roughly 10+ items/day across streams and programming.
+At 15 items of history, an outage longer than **~36 hours** pushes videos out of the feed
+window before they are ever seen. They are then unreachable: nothing re-scans, there is
+no backfill path, and — because no cursor is written — no evidence a gap exists.
+
+This is the same class of defect as
+[CW-05](#cw-05--wordpress-cursor-mixes-date-and-modified-skipping-documents), and worse
+in one respect: the WP cursor at least *records* a position that could be rewound.
+
+It also means the `source-panel` on the homepage shows nothing for video feeds, because
+that panel is driven entirely by `source_cursors`.
+
+**Fix.**
+
+1. Give each video feed a `source_cursors` row keyed `(body_id, 'youtube:<channel_id>')`,
+   written on every run with `last_seen_at`, `last_success_at`, and a zero-result error
+   mirroring the Senado alarm.
+2. Add a reconciliation workflow — weekly is enough — that lists deeper history via the
+   channel's uploads playlist rather than RSS, and inserts anything missing:
+
+```bash
+yt-dlp --flat-playlist --playlist-end 200 --print "%(id)s|%(title)s" \
+  "https://www.youtube.com/channel/<id>/streams"
+```
+
+3. Surface video feeds in the source panel so a stalled feed is visible.
+
+---
+
+## Structural
+
+### CW-08 — Business logic is trapped in JSON string literals
+
+**Severity:** structural
+
+The following all live as `jsCode` strings inside workflow exports, where they cannot
+be linted, type-checked, unit-tested, or meaningfully diffed:
+
+| Logic | Location |
+|---|---|
+| Document type classifier (7 regexes) | `wf-extract.json` → `Evaluar texto y título` |
+| Bill number parser (4 patterns, 2 prefixes) | `wf-bills.json` → `Derivar identidad y etapa` |
+| Legislative stage state machine | same node |
+| Spanish date parser | same node |
+| Corporation/committee extractor | same node |
+| YouTube RSS parser (hand-rolled XML regex) | `wf-ingest-video.json` → `Interpretar entradas RSS` |
+| Joomla URL normalizer + date parser | `wf-ingest-senado.json` → `Normalizar enlaces Senado` |
+| WordPress media normalizer + cursor math | `wf-ingest-wp.json` → `Normalizar lote` |
+| Chunking strategy | `wf-summarize.json` → `Crear fragmentos` |
+| ~250 lines of SQL across 14 nodes | all workflows |
+
+`Derivar identidad y etapa` encodes real domain knowledge about Colombian legislative
+procedure — the difference between *ponencia para primer debate* and *primer debate*,
+the `P.A.` / `PL` / `AC` / `ORD` numbering conventions. That knowledge is a string
+inside a JSON file with no test.
+
+`Interpretar entradas RSS` parses XML with `matchAll(/<entry>([\s\S]*?)<\/entry>/g)`.
+Regex XML parsing is fragile against namespace changes, attribute reordering, and CDATA
+edge cases — and YouTube's feed format is outside your control.
+
+**Fix.** Move the parsing/classification logic into the extractor sidecar as importable,
+tested Python (it already has FastAPI, a test harness, and a container). n8n keeps
+scheduling, HTTP, and SQL; it stops owning domain logic. Concretely, add endpoints:
+
+```
+POST /classify        { title, text } -> { doc_type, confidence }
+POST /parse-bills     { title, text, published_at } -> { bills[], session_date, corporation }
+POST /parse-feed      { kind, payload } -> { documents[] }
+```
+
+Each becomes a plain function with a table-driven test suite covering real fixtures
+from all four bodies. Reduces the workflow JSON by roughly half and makes the riskiest
+code reviewable.
+
+---
+
+### CW-09 — Testing is effectively absent
+
+**Severity:** structural
+
+The entire test suite:
+
+```python
+# services/extractor/tests/test_main.py
+def test_parse_vtt_removes_timing_tags_and_duplicates() -> None: ...
+```
+
+One test, covering `parse_vtt` — the lowest-risk pure function in the codebase.
+
+Not tested:
+
+- `_validate_url` (`services/extractor/app/main.py:52`) — the SSRF boundary, the single
+  most security-critical function present. No test for scheme rejection, IP-literal
+  rejection, suffix-match correctness, or the redirect re-validation loop.
+- `_require_api_key` — including the fail-open branch described in CW-13.
+- `_download` — size-limit enforcement, redirect cap, `content-length` spoofing.
+- Every n8n code node (CW-08) — structurally untestable where they currently live.
+- Every SQL statement — the claim queries, the CTE upserts, the dedupe branch.
+- The web layer entirely.
+
+`make test` runs `pytest` on that one file and then `cd web && npm test`, which is:
+
+```json
+"test": "tsc --noEmit"
+```
+
+A type check, not a test. The `make test` target currently provides false confidence.
+
+**Fix.** In priority order:
+
+1. `test_validate_url.py` — a parametrized table covering `http://`, IP literals
+   (v4 and v6), `evil-camara.gov.co` (must reject), `www.camara.gov.co` (must accept),
+   trailing-dot hosts, and a redirect chain that ends off-allowlist.
+2. `test_download.py` with a stub server — oversize body with a lying `content-length`,
+   7-hop redirect chain, timeout.
+3. Move code-node logic per CW-08, then table-test each parser against captured
+   fixtures from all four bodies.
+4. A `docker compose`-based integration test that runs the migration twice, seeds one
+   document, and asserts the second pipeline pass is a no-op. This is the check
+   `wiki/Quality-Attributes.md` already names as "the key regression test" and which
+   does not exist.
+
+---
+
+### CW-10 — No version control
+
+**Severity:** structural
+
+```
+$ git status
+fatal: not a git repository (or any parent up to mount point /)
+```
+
+477 MB on disk, including committed `.next/` build output (which `.gitignore` already
+anticipates excluding — the file exists and lists `.next/`, but nothing enforces it).
+
+Everything in CW-08 — the regexes, the SQL, the prompts, the stage machine — exists in
+exactly one mutable copy with no history, no blame, no revert, and no review surface.
+
+**Fix.**
+
+```bash
+git init && git add -A && git commit -m "Initial import"
+```
+
+The existing `.gitignore` is already correct for this tree. Verify `.env` is untracked
+before the first push.
+
+---
+
+### CW-11 — No migration framework
+
+**Severity:** structural
+
+`db/migrations/001_init.sql` is a single file made idempotent by hand: `IF NOT EXISTS`
+guards, `DO $$ ... EXCEPTION WHEN duplicate_object` blocks for every enum, and an
+`ON CONFLICT DO UPDATE` reseed of `bodies`.
+
+Lines 110–126 go further and introspect the catalog to detect a stale `search_vector`
+definition:
+
+```sql
+SELECT pg_get_expr(def.adbin, def.adrelid) INTO generated_expression
+FROM pg_attrdef def JOIN pg_attribute attribute ON ...
+WHERE def.adrelid = 'documents'::regclass AND attribute.attname = 'search_vector';
+
+IF generated_expression NOT LIKE '%spanish_unaccent%' THEN
+  DROP INDEX IF EXISTS documents_search_idx;
+  ALTER TABLE documents DROP COLUMN search_vector;
+  ALTER TABLE documents ADD COLUMN search_vector ... ;
+END IF;
+```
+
+That is a migration runner, reimplemented for one column. It is clever and it is a
+warning sign. There is no `schema_migrations` table, no ordering, no down path, and
+nowhere for `002` to go. The fixes in this document require at least three new
+migrations (CW-01 columns, CW-04 column, CW-07 trigger).
+
+**Fix.** Adopt a minimal runner before writing `002`. Options that fit this stack:
+
+- **`migra`/`sqitch`/`dbmate`** — dbmate is a single Go binary, reads plain `.sql`
+  files with `-- migrate:up` / `-- migrate:down` markers, and needs no application
+  runtime. Best fit here given the polyglot repo.
+- **Plain convention** — a `schema_migrations(version text primary key, applied_at
+  timestamptz)` table plus a ten-line `psql` wrapper in `scripts/`.
+
+Keep `001_init.sql` as-is for fresh volumes (the Docker entrypoint depends on it), and
+have the runner record `001` as applied when it finds the schema already present.
+
+---
+
+## Security
+
+### CW-12 — Extractor authentication fails open
+
+**Severity:** high · **Area:** `services/extractor/app/main.py:70`
+
+```python
+def _require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    expected = os.getenv("EXTRACTOR_API_KEY", "")
+    if expected and x_api_key != expected:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+```
+
+If `EXTRACTOR_API_KEY` is unset or empty, `expected` is falsy and **the check is
+skipped entirely** — both `/pdf-text` and `/transcript` become unauthenticated. A
+misconfiguration silently removes the only access control on the service rather than
+preventing it from starting.
+
+Two further problems:
+
+- `x_api_key != expected` is a non-constant-time comparison, leaking key material by
+  timing.
+- `docker-compose.yml` defaults the value to the literal `change-me-too`. An
+  unconfigured deployment ships with a publicly known key.
+
+**Fix.**
+
+```python
+import hmac
+
+@lru_cache(maxsize=1)
+def _expected_api_key() -> str:
+    key = os.getenv("EXTRACTOR_API_KEY", "")
+    if len(key) < 32:
+        raise RuntimeError("EXTRACTOR_API_KEY must be set to at least 32 characters")
+    return key
+
+def _require_api_key(x_api_key: str | None = Header(default=None)) -> None:
+    if not x_api_key or not hmac.compare_digest(x_api_key, _expected_api_key()):
+        raise HTTPException(status_code=401, detail="Invalid API key")
+```
+
+Call `_expected_api_key()` once at startup so a misconfigured container fails to boot
+rather than serving open. Remove the default from `docker-compose.yml` so the variable
+is required.
+
+---
+
+### CW-13 — No rate limiting on CPU-unbounded endpoints
+
+**Severity:** high · **Area:** `services/extractor/app/main.py`
+
+`/pdf-text` spawns `ocrmypdf --deskew --rotate-pages --optimize 1` with a 900-second
+timeout. `/transcript` spawns `yt-dlp` plus `faster-whisper` with a 900-second timeout.
+Both accept up to `MAX_DOWNLOAD_MB` (default 100 MB) of input. Neither has any
+concurrency cap, request quota, or queue.
+
+**▸ Measured 2026-09-20 — scope narrowed, magnitude confirmed.** The original framing
+treated `/transcript` as uniformly expensive. It is not — the split is stark:
+
+| path | share of traffic | cost per request |
+|---|---|---|
+| captions | 96.7% | **3–5 s**, negligible CPU (incl. a 294-min video) |
+| Whisper | 3.3% | **~389% CPU, 1.36 GiB**, 0.23x realtime |
+
+So the DoS concern does not apply to the common path at all. It applies squarely to the
+Whisper path, where it is now measured rather than asserted: a single transcription
+consumes ~3.9 cores of a 12-thread host. Four concurrent requests saturate it.
+
+This interacts badly with [CW-25](#cw-25--aborted-transcriptions-orphan-uncancellable-threads):
+because orphaned threads keep running after a client gives up, CW-01's unbounded retry
+can stack them. Three overlapping retries on one long video saturate the box, and no
+container resource limit exists to contain it. The semaphore proposed below is therefore
+load-bearing, not hygiene.
+
+Anyone who can reach the port — and port `8099` is published to the host in
+`docker-compose.yml` — can pin every core on the box with a handful of concurrent
+requests. The allowlist limits *what* can be fetched, not *how often*.
+
+There are also no container resource limits, so the sidecar can starve Postgres and the
+web tier on the same host.
+
+**Fix.**
+
+1. A process-wide `asyncio.Semaphore` sized to available cores, wrapping `_ocr` and
+   `_transcribe_audio`; return `429` when saturated rather than queueing unboundedly.
+2. `deploy.resources.limits` (cpus, memory) on the extractor service in Compose.
+3. Drop the host port publish for `8099` — only n8n needs it, over the shared network.
+4. Consider a per-key token bucket if the key is ever shared beyond n8n.
+
+---
+
+### CW-14 — Web tier connects as the owning role
+
+**Severity:** medium · **Area:** `docker-compose.yml`, `web/lib/db.ts:12`
+
+```yaml
+DATABASE_URL: ${DATABASE_URL:-postgresql://congreso:congreso@postgres:5432/congreso_watch}
+```
+
+`congreso` is `POSTGRES_USER` — the database owner. The web tier performs zero writes;
+every statement in `web/lib/db.ts` is a `SELECT`. It is running with DDL rights on the
+system of record for no reason.
+
+`wiki/Quality-Attributes.md` files read-only credentials under "production hardening".
+It is two statements:
+
+```sql
+CREATE ROLE congreso_web LOGIN PASSWORD '...';
+GRANT CONNECT ON DATABASE congreso_watch TO congreso_web;
+GRANT USAGE ON SCHEMA public TO congreso_web;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO congreso_web;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO congreso_web;
+```
+
+**Fix.** Add the role to the migration, add `WEB_DATABASE_URL` to `.env.example`, point
+the `web` service at it.
+
+---
+
+### CW-15 — Postgres published to the host
+
+**Severity:** medium · **Area:** `docker-compose.yml`
+
+```yaml
+postgres:
+  ports:
+    - "5432:5432"
+```
+
+Nothing outside the Compose network requires this. `README.md` uses it for
+`PUBLIC_DATABASE_URL` in the verification steps and for the Socrata backfill — both
+developer conveniences.
+
+**Fix.** Bind to loopback only (`127.0.0.1:5432:5432`) at minimum, or move the port
+publish into a `docker-compose.override.yml` that is not used in deployment. Same for
+extractor `8099` per CW-13.
+
+---
+
+## Minor
+
+### CW-16 — `bills.titulo` is never populated by the live pipeline
+
+**Area:** `n8n/workflows/wf-bills.json`, node `Guardar proyectos y sesión`
+
+```sql
+INSERT INTO bills (body_id, numero, estado, first_seen_at, last_movement_at)
+SELECT $2::uuid, item->>'numero', item->>'stage', ...
+ON CONFLICT (body_id, numero) DO UPDATE SET
+  estado = EXCLUDED.estado,
+  last_movement_at = GREATEST(bills.last_movement_at, EXCLUDED.last_movement_at)
+```
+
+`titulo` is absent from both the column list and the conflict update. Every bill
+discovered by the pipeline has `titulo IS NULL` permanently.
+
+The UI renders that as `"Título no publicado"` in two places
+(`web/app/page.tsx`, `web/app/proyecto/[numero]/page.tsx`). Only Cartagena bills that
+happen to be covered by the Socrata backfill — which *does* set `titulo` — will ever
+show a title. The "Proyectos en movimiento" panel will look broken for everything
+national.
+
+**Fix.** `Derivar identidad y etapa` already has the document title and the first 8,000
+characters of text in scope. Capture the clause following the bill number as a
+provisional title, write it, and use `coalesce(bills.titulo, EXCLUDED.titulo)` so a
+better title never gets overwritten by a worse one.
+
+---
+
+### CW-17 — `estado` and `last_movement_at` can disagree
+
+**Area:** `n8n/workflows/wf-bills.json`
+
+```sql
+estado = EXCLUDED.estado,                                              -- unconditional
+last_movement_at = GREATEST(bills.last_movement_at, EXCLUDED.last_movement_at)  -- monotonic
+```
+
+`last_movement_at` refuses to move backwards; `estado` does not. A late-arriving older
+document — which the `ORDER BY published_at ASC` claim makes likely during backfill —
+rewinds the displayed stage while the date stays put. The bill page then shows
+"ETAPA ACTUAL · radicación" dated three months after second debate.
+
+**Fix.** Make `estado` follow the same monotonic rule:
+
+```sql
+estado = CASE WHEN EXCLUDED.last_movement_at >= coalesce(bills.last_movement_at, '-infinity')
+              THEN EXCLUDED.estado ELSE bills.estado END
+```
+
+Better still, derive `estado` in the read path as the `stage` of the most recent
+`bill_events` row and stop storing it denormalized.
+
+---
+
+### CW-18 — `force-dynamic` on the most cacheable workload imaginable
+
+**Area:** all five pages under `web/app/`
+
+```
+web/app/page.tsx:8:                export const dynamic = "force-dynamic";
+web/app/buscar/page.tsx:5:         export const dynamic = "force-dynamic";
+web/app/cuerpo/[slug]/page.tsx:7:  export const dynamic = "force-dynamic";
+web/app/sesion/[id]/page.tsx:6:    export const dynamic = "force-dynamic";
+web/app/proyecto/[numero]/page.tsx:6: export const dynamic = "force-dynamic";
+```
+
+This is a public, read-only, append-only archive of government PDFs updated hourly at
+best. Every single page view runs four uncached queries against the system of record
+(`getHomeData` issues four in `Promise.all`). There is no ISR, no `revalidate`, no CDN
+layer, and the connection pool is capped at `max: 10`.
+
+**Fix.** `export const revalidate = 60` on the homepage and body pages;
+`revalidate = 300` on session and bill detail. Keep `force-dynamic` only on `/buscar`,
+where the query string is unbounded. This is strictly better on every axis and costs
+one line per file.
+
+---
+
+### CW-19 — Every schedule fires on the hour
+
+**Area:** all ingest workflows
+
+```
+wf-ingest-wp      "0 * * * *"  ×3 triggers (Cámara, Asamblea, Concejo)
+wf-ingest-senado  hourly
+wf-ingest-video   hourly
+```
+
+Five executions start simultaneously at `:00`, hitting four government servers plus
+YouTube at once, then going quiet for 59 minutes.
+
+`wiki/Quality-Attributes.md` argues at length that politeness toward source systems is
+a correctness property — "aggressive crawling risks blocking the system and harming
+public access." A synchronized thundering herd is the opposite of that argument.
+
+**Fix.** Stagger: `7 * * * *`, `19 * * * *`, `31 * * * *`, `43 * * * *`, `53 * * * *`.
+Zero cost, honours the stated principle.
+
+---
+
+### CW-20 — Timezone split between storage and display
+
+**Area:** `wf-digest.json`, `web/lib/db.ts`, `web/lib/format.ts`
+
+`CURRENT_DATE` in `Recopilar actividad diaria`, in the digest insert, and in the agenda
+query (`WHERE s.session_date >= CURRENT_DATE`) evaluates in the Postgres session
+timezone — UTC by default, as the `postgres:16-alpine` image is not configured
+otherwise. The UI formats everything in `America/Bogota`:
+
+```js
+const dateFormatter = new Intl.DateTimeFormat("es-CO", { ..., timeZone: "America/Bogota" });
+```
+
+Bogotá is UTC−5 year-round. Between 19:00 and 23:59 local, `CURRENT_DATE` has already
+rolled over. A session at 19:30 on the 3rd is filed as the 4th and disappears from
+"próximas agendas" a day early; the 06:00 digest's `CURRENT_DATE` is correct only
+because 06:00 Bogotá is 11:00 UTC.
+
+**Fix.** Set `TZ` / `PGTZ=America/Bogota` on the Postgres service, or replace every
+`CURRENT_DATE` with `(now() AT TIME ZONE 'America/Bogota')::date`. The latter is
+explicit and survives an image change.
+
+---
+
+### CW-21 — Outdated model identifier as the default in three places
+
+**Area:** `.env.example`, `n8n/README.md`, three workflow expressions
+
+```
+ANTHROPIC_MODEL=claude-sonnet-4-5
+ANTHROPIC_CLASSIFIER_MODEL=claude-haiku-4-5
+```
+
+and `$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'` hardcoded as the fallback in
+`Resumir fragmento`, `Consolidar resumen`, and both claim queries in `wf-summarize`.
+
+Current models are the Claude 5 family: `claude-sonnet-5`, `claude-opus-5`. Note the
+model string is part of the `summaries` uniqueness key `(subject_type, subject_id,
+model, input_sha256)`, so changing it correctly triggers re-summarization of everything
+— budget for that before flipping it.
+
+**Fix.** Update `.env.example` and `n8n/README.md`. Consider removing the inline
+fallbacks entirely so a missing variable fails loudly rather than silently selecting a
+model nobody chose.
+
+---
+
+### CW-22 — Database errors render as 404s
+
+**Area:** `web/app/cuerpo/[slug]/page.tsx`, `sesion/[id]`, `proyecto/[numero]`
+
+```tsx
+const body = await getBody(slug).catch(() => null);
+if (!body) notFound();
+```
+
+`getBody`, `getSession` and `getBill` have no internal error handling (unlike
+`getHomeData`, which distinguishes the two with its `available` flag). Any connection
+failure, timeout, or malformed-UUID cast error becomes an indistinguishable "not
+found". A user told a real record does not exist will not retry; an operator watching
+for 5xx will see nothing.
+
+Note `getSession` casts `$1::uuid` — a non-UUID path segment raises
+`invalid input syntax for type uuid` at the database, which is caught and shown as 404.
+Functionally acceptable, but it means every crawler hitting `/sesion/foo` costs a
+round trip.
+
+**Fix.** Distinguish the cases:
+
+```tsx
+const result = await getBody(slug);        // throws on infrastructure failure
+if (!result) notFound();                    // null means genuinely absent
+```
+
+Let the error boundary render a 500, and add a UUID-shape guard before the query in
+`getSession`.
+
+---
+
+### CW-23 — Documentation outweighs implementation roughly 7:1
+
+**Area:** `wiki/`
+
+```
+wiki words:  5,508  (9 documents + 5 ADRs)
+code lines:    724  (extractor + web lib + pages + backfill)
+```
+
+The ratio itself is not the problem. The problem is that the wiki documents behaviour
+the system does not have — CW-01 is contradicted directly by the resilience table in
+`wiki/Quality-Attributes.md`, and the "architectural verification checklist" at the end
+of that file lists eight checks, none of which exist as executable tests (CW-09).
+
+Aspirational architecture documentation ages into misinformation, and it is more
+dangerous than no documentation because it is trusted.
+
+**Fix.** Either implement the claims or mark them as intended-not-implemented. The
+verification checklist should become the integration test suite proposed in CW-09 —
+it is a good list, which makes its absence in code more conspicuous.
+
+---
+
+### CW-28 — No relevance filter on video
+
+**Severity:** minor (cost) · **Area:** `n8n/workflows/wf-ingest-video.json`
+· **▸ Measured 2026-09-20**
+
+Documents get a two-stage relevance filter: a regex classifier in `Evaluar texto y
+título`, then an LLM classifier, with an `irrelevant` bucket that `wf-summarize` excludes
+via `d.doc_type <> 'irrelevant'`.
+
+Videos get nothing. Every item in the RSS feed is inserted, transcribed and summarized.
+The `videos` table has no `doc_type` column and no equivalent filter anywhere.
+
+Measured against 60 recent items from Canal Congreso's `/streams` tab:
+
+| bucket | n |
+|---|---:|
+| English dubs (duplicate content, re-transcribed and re-summarized) | 18 |
+| Comisión sessions | 16 |
+| Plenaria Senado | 10 |
+| foros / eventos / otro | 9 |
+| Plenaria Cámara | 6 |
+| 24/7 live signal (`SEÑAL EN VIVO`) | 1 |
+
+Only **32/60** are attributable Spanish legislative sessions. The `/videos` tab is worse
+— 59/60 are TV programming (`Noticiero del Senado`, `Frecuencia Legislativa`,
+`In a Nutshell`, a national songwriting contest).
+
+Two costs. The 18 English dubs are the *same sessions* in another language, so they pay
+full transcription and summarization for content already in the archive, then appear as
+duplicate entries. And the `SEÑAL EN VIVO` item is a perpetual live stream — yt-dlp on a
+24/7 broadcast is an unbounded operation, which meets the orphaned-thread problem in
+[CW-25](#cw-25--aborted-transcriptions-orphan-uncancellable-threads).
+
+**Fix.** Filter at discovery, before anything is inserted:
+
+```js
+const t = title.toUpperCase();
+if (/SEÑAL EN VIVO/.test(t)) return null;                       // perpetual stream
+if (/\b(PLENARY|HOUSE OF REPRESENTATIVES|SENATE|BEFORE THE)\b/.test(t)
+    && !/PLENARIA|CÁMARA|SENADO|COMISIÓN/.test(t)) return null; // English dub
+if (!/PLENARIA|COMISIÓN|SESIÓN|AUDIENCIA/.test(t)) return null; // not a session
+```
+
+Also reject `is_live` items outright, and add a `relevance` column to `videos` so
+rejections are auditable rather than invisible.
+
+---
+
+### CW-29 — The Asamblea de Bolívar channel is empty
+
+**Severity:** minor · **Area:** deployment configuration · **▸ Measured 2026-09-20**
+
+`@asambleadebolivar` resolves to `UCX3zzBbab5HVCRXhLO1fzQg`, but:
+
+```
+$ yt-dlp --flat-playlist ".../channel/UCX3zzBbab5HVCRXhLO1fzQg/videos"
+ERROR: [youtube:tab] UCX3zzBbab5HVCRXhLO1fzQg: This channel does not have a videos tab
+
+$ curl ".../feeds/videos.xml?channel_id=UCX3zzBbab5HVCRXhLO1fzQg"   ->  0 <entry> elements
+```
+
+One of the four tracked bodies has no video source at all. That may simply be the truth
+about this body, but it is not recorded anywhere, and `wiki/` implies four video feeds.
+
+The `.filter(f => f.channel_id)` guard handles a *blank* env var correctly. It does not
+handle a *configured but dead* channel: that polls an empty feed hourly, forever, writing
+no error — unlike the Senado workflow, which has an explicit zero-result alarm. Given
+[CW-27](#cw-27--video-ingest-has-no-cursor-so-outages-lose-videos-permanently) (no cursor
+at all for video), there is nowhere for such an alarm to even be written today.
+
+**Fix.** Leave `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR` blank and say so explicitly in
+`n8n/README.md` and the wiki. Once CW-27 lands, add the same zero-result alarm the Senado
+ingest has, so a channel that goes quiet is distinguishable from one that was never live.
+
+---
+
+### CW-30 — Every caption track is downloaded twice
+
+**Severity:** minor · **Area:** `services/extractor/app/main.py:252`
+· **▸ Measured 2026-09-20**
+
+```python
+"--sub-langs", f"{payload.language}.*,{payload.language}",
+```
+
+For `language="es"` this matches both `es` and `es-orig`, and YouTube serves both.
+Measured across 12 videos: **12.2 MB downloaded, 6.1 MB (50%) redundant**, and the parsed
+text was **byte-identical in 12/12 cases**.
+
+The sidecar then picks the first file from `sorted(directory.glob("*.vtt"))`. That yields
+`media.es-orig.vtt` before `media.es.vtt` because `-` (0x2D) sorts before `.` (0x2E) —
+which happens to be the *better* track (raw ASR rather than a processed/translated one).
+**Correct by accident**, and it would silently flip if the naming or language ever
+changed.
+
+**Fix.** Request one track and choose it explicitly:
+
+```python
+"--sub-langs", f"{lang}-orig,{lang}",
+# then prefer -orig deliberately, not by byte ordering:
+caption_files = sorted(directory.glob("*.vtt"),
+                       key=lambda p: (0 if "-orig" in p.name else 1, p.name))
+```
+
+---
+
+### CW-31 — No way to force or redo a transcription
+
+**Severity:** minor · **Area:** `services/extractor/app/main.py`
+
+`/pdf-text` accepts `force_ocr: bool` to bypass the text-layer heuristic.
+`/transcript` has no equivalent — it always tries captions first and returns them if
+non-empty.
+
+That means there is no way to re-transcribe a video whose auto-captions are poor, and
+YouTube auto-captions on chamber audio are exactly where quality varies most: crosstalk,
+poor microphones, and proper nouns. The measured sample was **0% manual captions and
+100% auto** across all 60 videos, so every transcript in the archive is machine-generated
+with no recourse.
+
+It also blocks operational work: there is no way to benchmark Whisper against captions on
+the same video, which is why the 0.23x realtime figure in
+[Appendix C](#appendix-c--empirical-validation-2026-09-20) still includes model-download
+time — no clean warm-cache measurement was obtainable.
+
+**Fix.** Mirror the `/pdf-text` shape:
+
+```python
+class TranscriptRequest(BaseModel):
+    url: HttpUrl
+    language: str = Field(default="es", pattern=r"^[a-zA-Z-]{2,12}$")
+    force_whisper: bool = False
+```
+
+Store `transcript_source` (the column already exists) so caption-derived and
+Whisper-derived transcripts stay distinguishable in the UI, the same way `ocr_used` is
+disclosed for documents.
+
+---
+
+## Appendix A — Failure-path patch
+
+Concrete remediation for [CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline) and
+[CW-02](#cw-02--videos-get-exactly-one-transcription-attempt-ever). Not applied.
+
+### A.1 — Migration `002_failure_tracking.sql`
+
+```sql
+BEGIN;
+
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+ALTER TABLE videos    ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0;
+
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS last_failed_at timestamptz;
+ALTER TABLE videos    ADD COLUMN IF NOT EXISTS last_failed_at timestamptz;
+
+-- Partial indexes so claim queries stay cheap as the failed set grows.
+CREATE INDEX IF NOT EXISTS documents_claimable_idx
+  ON documents (status, published_at DESC)
+  WHERE status <> 'failed';
+
+CREATE INDEX IF NOT EXISTS videos_claimable_idx
+  ON videos (status, published_at DESC)
+  WHERE status <> 'failed';
+
+-- Operator view: everything currently stuck, and why.
+CREATE OR REPLACE VIEW pipeline_failures AS
+  SELECT 'document' AS kind, d.id, b.short_name AS body, d.title,
+         d.status, d.attempts, d.last_failed_at, d.error_message
+  FROM documents d JOIN bodies b ON b.id = d.body_id
+  WHERE d.status = 'failed' OR d.attempts >= 2
+  UNION ALL
+  SELECT 'video', v.id, b.short_name, v.title,
+         v.status, v.attempts, v.last_failed_at, v.error_message
+  FROM videos v JOIN bodies b ON b.id = v.body_id
+  WHERE v.status = 'failed' OR v.attempts >= 2;
+
+COMMIT;
+```
+
+`MAX_ATTEMPTS = 3` is assumed throughout below. Make it an n8n environment variable if
+you want it tunable without editing workflow JSON.
+
+### A.2 — Claim queries: count the attempt on claim, not on success
+
+The attempt must be recorded when work *starts*, because a crashed execution never
+reaches a success handler. Applies to `wf-extract`, `wf-summarize` (both claims), and
+`wf-bills`.
+
+```sql
+-- wf-extract · Reclamar documento
+WITH candidate AS (
+  SELECT id FROM documents
+  WHERE status = 'new'
+    AND attempts < 3
+    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')
+  ORDER BY published_at DESC NULLS LAST, created_at DESC
+  FOR UPDATE SKIP LOCKED LIMIT 10
+)
+UPDATE documents d
+SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1
+FROM candidate c WHERE d.id = c.id
+RETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;
+```
+
+Changes from current: `attempts < 3` guard, `attempts + 1` increment, `DESC` ordering
+per CW-06, `LIMIT 10` per CW-06, `attempts` returned so the error handler knows whether
+this was the last try.
+
+Apply the same three edits to:
+
+- `wf-summarize` → `Reclamar documento extraído` (30-minute lease)
+- `wf-summarize` → `Reclamar video transcrito` (30-minute lease)
+- `wf-bills` → `Reclamar documento resumido` (20-minute lease)
+
+### A.3 — The shared failure-handler node
+
+Add one Postgres node per workflow, named `Registrar fallo`, wired to the **error
+output** of every fallible node. Query:
+
+```sql
+UPDATE documents SET
+  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,
+  error_message = left($2, 2000),
+  last_failed_at = now(),
+  locked_at = NULL,
+  locked_by = NULL
+WHERE id = $1::uuid
+RETURNING id, status, attempts;
+```
+
+`queryReplacement`:
+
+```
+={{ [ $('Reclamar documento').item.json.id,
+      `${$json.error?.name || 'Error'}: ${$json.error?.message || JSON.stringify($json).slice(0,500)}` ] }}
+```
+
+Note the lease is released immediately rather than left to expire — a failed attempt
+should be retryable on the next tick, not 20 minutes later. The `attempts` counter,
+not the lease, is now what bounds retries.
+
+The video equivalent targets `videos` with the same shape.
+
+### A.4 — Wiring the error outputs
+
+For each node listed below, set in the node JSON:
+
+```json
+"onError": "continueErrorOutput",
+"retryOnFail": true,
+"maxTries": 2,
+"waitBetweenTries": 3000
+```
+
+then connect its **second** main output to `Registrar fallo`.
+
+| Workflow | Nodes needing an error output |
+|---|---|
+| `wf-extract` | `Descargar PDF`, `Extraer texto n8n`, `OCR sidecar`, `Clasificar título económico`, `Aplicar clasificación` |
+| `wf-summarize` | `Resumir fragmento`, `Validar resumen parcial`, `Consolidar resumen`, `Preparar guardado` |
+| `wf-bills` | `Derivar identidad y etapa`, `Guardar proyectos y sesión` |
+| `wf-digest` | `Redactar digest`, `Validar digest` |
+| `wf-transcribe` (new, CW-02) | `Obtener transcripción`, `Guardar transcripción` |
+
+`retryOnFail` handles transient 429s and network blips in-execution; `Registrar fallo`
+handles everything that survives that. The two are complementary — without
+`retryOnFail`, a single rate-limit response burns one of three permanent attempts.
+
+Connections JSON for one example — note output index `1` is the error branch:
+
+```json
+"OCR sidecar": {
+  "main": [
+    [ { "node": "Normalizar OCR",   "type": "main", "index": 0 } ],
+    [ { "node": "Registrar fallo",  "type": "main", "index": 0 } ]
+  ]
+}
+```
+
+### A.5 — Make the JSON parsers fail cleanly
+
+`Validar resumen parcial`, `Preparar guardado` and `Validar digest` currently throw a
+bare `Error`, which kills the execution before any handler runs. With A.4 in place the
+throw is caught by the error output — but the message should carry enough to diagnose:
+
+```js
+let partial;
+try {
+  partial = JSON.parse(raw);
+} catch (cause) {
+  throw new Error(
+    `Claude devolvió JSON inválido (chunk ${$json.chunk_index}/${$json.chunk_total}, ` +
+    `${raw.length} chars): ${raw.slice(0, 300)}`
+  );
+}
+```
+
+Consider also a repair pass before giving up — trimming to the outermost `{...}` pair
+recovers the majority of real-world malformed-JSON responses:
+
+```js
+const repaired = raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1);
+```
+
+### A.6 — New workflow `wf-transcribe.json` (CW-02)
+
+```
+Cada 10 minutos
+  → Reclamar video sin transcripción   (postgres, claim + attempts, 45-min lease)
+  → Obtener transcripción              (httpRequest, sidecar, 1800s, error → Registrar fallo)
+  → Guardar transcripción              (postgres, sets status='extracted', clears lease)
+```
+
+Claim query as given in [CW-02](#cw-02--videos-get-exactly-one-transcription-attempt-ever).
+`wf-ingest-video` is then truncated after `Insertar videos nuevos` — it discovers and
+inserts only, and the transcribe node and its downstream are deleted from that file.
+
+This also fixes the inline-blocking problem: transcription no longer sits inside the
+hourly discovery run.
+
+### A.7 — Surfacing failures in the web UI
+
+`getHomeData` already computes a per-body source panel. Extend the `sources` query:
+
+```sql
+count(d.id) FILTER (WHERE d.status = 'failed')::int AS failed_count,
+```
+
+and add to the `SourceStatus` type in `web/lib/types.ts`:
+
+```ts
+failed_count: number;
+```
+
+Then in the `source-panel` block of `web/app/page.tsx`, the badge already branches on
+`source.last_error`; add the failed count so a stuck pipeline is visible without a
+psql session. Pair with the backlog gauge from CW-06.
+
+### A.8 — Ordering
+
+1. `002_failure_tracking.sql` — additive, safe to apply live.
+2. Claim query edits (A.2) — safe; `attempts` defaults to 0 so nothing is
+   retroactively excluded.
+3. Error handler + wiring (A.3, A.4) — the substantive change; test one workflow
+   end-to-end before doing the rest.
+4. Parser hardening (A.5).
+5. `wf-transcribe` split (A.6) — independent of 1–4, can proceed in parallel.
+6. UI surfacing (A.7).
+
+Steps 1–2 are worth doing immediately even if the rest waits: they stop the unbounded
+retry loop and the associated API spend, which is the acute problem.
+
+---
+
+## Appendix B — What is working well
+
+Recorded so it does not get refactored away by accident.
+
+- **Idempotency is designed in, not bolted on.** The summary uniqueness key
+  `(subject_type, subject_id, model, input_sha256)` is exactly right: re-running cannot
+  re-bill for unchanged input, and a model change correctly invalidates.
+- **Lease-based claiming with `FOR UPDATE SKIP LOCKED`** is the correct primitive at
+  this scale. No broker, no Redis, no invented protocol. CW-06 is a tuning problem, not
+  a design problem.
+- **SSRF defence is above average** (`services/extractor/app/main.py:52`): HTTPS-only,
+  IP-literal rejection, suffix-matched allowlist, and — the part most implementations
+  miss — `follow_redirects=False` with full re-validation on every hop, plus a redirect
+  cap and streaming size enforcement that does not trust `content-length`.
+- **Bill numbering is consistent across two independently written codepaths.**
+  `scripts/backfill_socrata.py:66` produces `PA-{:03d}-{year}`; the n8n regex builder
+  produces the same. That is deliberate and it is what makes the backfill merge cleanly
+  with live ingest.
+- **The Senado adapter is correctly isolated.** Joomla HTML scraping is the most
+  fragile input in the system, and it is the one that gets its own workflow, its own
+  cursor, and a zero-result alarm that writes `last_error`. ADR-004 argues this well.
+- **The extractor is genuinely stateless.** Temp directories are context-managed, the
+  container runs as uid 10001 non-root, and the Whisper model is `lru_cache`'d rather
+  than reloaded per request.
+- **`n8n/README.md` is the best document in the repo.** Activation order,
+  `NODE_FUNCTION_ALLOW_BUILTIN=crypto`, the Postgres node version pin with its reason,
+  credential portability, and the first-run cursor seed. That is real operational
+  knowledge written by someone who hit each of those problems.
+- **The four-body seed uses fixed UUIDs** with `ON CONFLICT DO UPDATE`, which is what
+  makes the workflow JSON portable across environments without credential or ID
+  rewriting.
+
+---
+
+## Appendix C — Empirical validation (2026-09-20)
+
+Everything above marked **▸ Measured** comes from this run. Executed against the running
+Compose stack and live YouTube sources. Two findings revised the original review
+*downward*; four new critical issues came out of it.
+
+### C.1 — What was run
+
+| step | method |
+|---|---|
+| Channel resolution | `yt-dlp -J` on handles, `ytsearch` for the rest |
+| Discovery | `curl` on `feeds/videos.xml?channel_id=…` — the same endpoint `wf-ingest-video` uses |
+| Caption availability | `yt-dlp -J`, inspecting `subtitles` / `automatic_captions` for `es*` |
+| Caption download | the exact flags from `main.py:243-256`, including `--sub-langs "es.*,es"` |
+| Parsing | the real `parse_vtt` extracted verbatim from `services/extractor/app/main.py` |
+| End-to-end | `POST /transcript` against the running container |
+| Whisper | forced via the one caption-less short video in the sample |
+| Orphan behaviour | client aborted mid-transcription, container CPU/RSS sampled for 5 min |
+
+Sample: 60 videos across three channels, history to 2019, 53 hours of material.
+
+### C.2 — Channels as they actually exist
+
+| body | channel | id | state |
+|---|---|---|---|
+| Cámara | Cámara de Representantes | `UCzescUFTh2jiZkYIx9uZtqA` | active |
+| Cámara + Senado | **Canal Congreso Colombia** | `UCJfKMFp7dtO8mpHT56X0kJQ` | active — **carries both** ([CW-26](#cw-26--channelbody-attribution-is-impossible-as-designed)) |
+| Concejo de Cartagena | Concejo Distrital de Cartagena | `UCX97c2GWfjPKBY5huL1QqcA` | active |
+| Asamblea de Bolívar | asambleadebolivar | `UCX3zzBbab5HVCRXhLO1fzQg` | **empty** ([CW-29](#cw-29--the-asamblea-de-bolívar-channel-is-empty)) |
+
+Plenary sessions live on the `/streams` tab, not `/videos`. RSS includes both.
+
+### C.3 — Caption hit rate: 96.7%
+
+| channel | n | manual | auto | none | hit |
+|---|---:|---:|---:|---:|---:|
+| canal-congreso | 20 | 0 | 20 | 0 | 100% |
+| camara | 20 | 0 | 19 | 1 | 95% |
+| concejo-cartagena | 20 | 0 | 19 | 1 | 95% |
+| **total** | **60** | **0** | **58** | **2** | **96.7%** |
+
+Zero manual captions anywhere — every transcript in the archive will be machine-generated
+([CW-31](#cw-31--no-way-to-force-or-redo-a-transcription)).
+
+End-to-end through the live sidecar, 4/4 returned `source=captions`:
+
+```
+QKyuouNbXfw  captions   5,847 chars   3s
+ZbbFgGK-RQw  captions  16,018 chars   4s
+2Z66hJzwQXE  captions  24,185 chars   4s
+7J6LDTc-8tw  captions  53,792 chars   5s
+```
+
+**The two misses were not random.** One was a 25-min TV programme; the other a
+**249-minute** Concejo session from 2020. Misses skew toward the videos most expensive to
+fall back on.
+
+### C.4 — Transcript size vs the 192k ceiling
+
+Twelve videos parsed with the real `parse_vtt`:
+
+```
+video        min   chars    chunks  trunc   es-orig vs es
+7Mr6D514DF8  215   148,934    14      -     identical
+9LSOU2-UHEw  294   132,952    12      -     identical
+mfBgKWpFVkc  208   112,816    10      -     identical
+4Vr1_m1brAk  180   101,925     9      -     identical
+…
+over the 192,000-char ceiling: 0/12   (and 0/60 by duration extrapolation)
+```
+
+Speech density ~693 chars/min → ceiling ≈ 277 min of continuous speech. See the revision
+in [CW-03](#cw-03--long-documents-are-silently-truncated-at-192k-chars). All 12 videos
+produced two byte-identical VTTs
+([CW-30](#cw-30--every-caption-track-is-downloaded-twice)).
+
+### C.5 — Whisper: broken, then measured
+
+Forcing the fallback returned HTTP 500 —
+[CW-24](#cw-24--the-whisper-fallback-is-broken-in-the-shipped-image). After
+`pip install requests` in the running container:
+
+```
+344s wall / 1500s audio = 0.23x realtime   (includes one-time ~480MB model download)
+source=whisper  chars=19,045  HTTP=200
+peak: ~389% CPU, 1.36 GiB RSS
+→ 249-min caption-less session ≈ 57 min, against n8n's 30-minute timeout
+```
+
+Output was legible Spanish; 19,045 chars from 25 min is consistent with the ~693
+chars/min caption rate, so the two paths agree on density.
+
+### C.6 — Orphaned thread, confirmed
+
+Client aborted at 40 s, simulating n8n's timeout:
+
+```
+baseline CPU      2.99%
+client gone       16:49:09
+  +12s            CPU=386.63%  MEM=1.190GiB
+  +36s            CPU=389.96%  MEM=1.189GiB
+  +72s            CPU=385.97%  MEM=1.361GiB
+returned to idle  16:54:26   ->  317s past the abort
+final             CPU=0.09%
+log output for the abandoned request: NONE
+```
+
+Ran the full job to completion (~357 s, matching the 344 s standalone run) and discarded
+the result — [CW-25](#cw-25--aborted-transcriptions-orphan-uncancellable-threads).
+
+### C.7 — Confidence and limits
+
+- **The 96.7% rate is an upper bound.** Measured from a residential IP. Caption fetching
+  is the part of yt-dlp most affected by YouTube bot-detection; a datacenter deployment
+  may do materially worse. Re-measure from the deployment host before relying on it.
+- **The sample skews recent.** Only the Concejo set reaches back to 2019; the other two
+  cover ~3 weeks. Older videos may have different caption coverage.
+- **0.23x realtime is pessimistic**, including model download. No clean warm-cache figure
+  was obtainable because `/transcript` has no `force_whisper`
+  ([CW-31](#cw-31--no-way-to-force-or-redo-a-transcription)).
+- **Single-host CPU figures.** AMD Ryzen 5 5600G, 12 threads, `WHISPER_MODEL=small`,
+  `compute_type=int8`. Different hardware moves CW-13 and CW-25 proportionally.
+- **Document truncation was NOT measured.** CW-03's document case — an OCR'd 400-page
+  acta — remains untested and is the outstanding risk.
+
+### C.8 — State of the environment
+
+No project files were modified by this validation. The only mutation was
+`pip install requests` **inside the running extractor container**, which is ephemeral and
+reverted by:
+
+```bash
+docker compose up -d --build
+```
+
+Note that rebuilding also restores the CW-24 breakage until `requests` is added to
+`requirements.txt`.

@@ -1,0 +1,87 @@
+{
+  "name": "Congreso Watch · Ingesta Senado Joomla",
+  "nodes": [
+    {
+      "id": "senate-trigger",
+      "name": "Cada hora · Senado",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-760, 0],
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "30 * * * *" }] } }
+    },
+    {
+      "id": "senate-cursor",
+      "name": "Leer cursor Senado",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-530, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO source_cursors (body_id, source) VALUES ('4b8ea427-3af9-4989-8ae5-36e688871955', 'joomla-agendas') ON CONFLICT DO NOTHING;\nSELECT '4b8ea427-3af9-4989-8ae5-36e688871955'::uuid AS body_id, 'joomla-agendas'::text AS source, last_seen_at, last_seen_id FROM source_cursors WHERE body_id = '4b8ea427-3af9-4989-8ae5-36e688871955' AND source = 'joomla-agendas';",
+        "options": {}
+      }
+    },
+    {
+      "id": "fetch-senate-list",
+      "name": "Descargar listado Joomla",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-300, 0],
+      "parameters": {
+        "url": "={{ $env.SENADO_AGENDA_URL || 'https://www.secretariasenado.gov.co/index.php/orden-del-dia-senado' }}",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [{ "name": "User-Agent", "value": "={{ $env.APP_USER_AGENT }}" }] },
+        "options": { "response": { "response": { "responseFormat": "text", "outputPropertyName": "html" } }, "timeout": 90000 }
+      }
+    },
+    {
+      "id": "extract-links",
+      "name": "Extraer enlaces PDF",
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [-70, 0],
+      "parameters": {
+        "operation": "extractHtmlContent",
+        "sourceData": "json",
+        "dataPropertyName": "html",
+        "extractionValues": { "values": [{ "key": "links", "cssSelector": "a[href*='/orden-del-dia-senado/'][href$='/file']", "returnValue": "attribute", "attribute": "href", "returnArray": true }] },
+        "options": { "cleanUpText": true }
+      }
+    },
+    {
+      "id": "normalize-senate",
+      "name": "Normalizar enlaces Senado",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [170, 0],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const cursor = $('Leer cursor Senado').first().json;\nconst links = [...new Set($input.all().flatMap(i => Array.isArray(i.json.links) ? i.json.links : []))];\nconst months = { enero:1, febrero:2, marzo:3, abril:4, mayo:5, junio:6, julio:7, agosto:8, septiembre:9, octubre:10, noviembre:11, diciembre:12 };\nconst docs = [];\nfor (const href of links) {\n  const absolute = new URL(href, 'https://www.secretariasenado.gov.co').toString();\n  const match = absolute.match(/orden-del-dia-senado\\/(\\d+)-([^/]+)\\/file/i);\n  if (!match) continue;\n  const id = Number(match[1]);\n  if (cursor.last_seen_id && id <= Number(cursor.last_seen_id)) continue;\n  const slug = match[2];\n  const dateMatch = slug.match(/(\\d{1,2})-(?:de-)?(enero|febrero|marzo|abril|mayo|junio|julio|agosto|septiembre|octubre|noviembre|diciembre)-(?:de-)?(20\\d{2})/i);\n  const published = dateMatch ? `${dateMatch[3]}-${String(months[dateMatch[2].toLowerCase()]).padStart(2,'0')}-${dateMatch[1].padStart(2,'0')}T12:00:00-05:00` : new Date().toISOString();\n  docs.push({ source_id: String(id), source_url: absolute.replace(/\\/file$/, ''), file_url: absolute, title: slug.replaceAll('-', ' ').replace(/\\b\\w/g, c => c.toUpperCase()), published_at: published, modified_at: published, metadata: { joomla_slug: slug } });\n}\ndocs.sort((a,b) => Number(a.source_id) - Number(b.source_id));\nreturn [{ json: { body_id: cursor.body_id, source: cursor.source, documents: docs, last_seen_id: docs.length ? Number(docs.at(-1).source_id) : cursor.last_seen_id, last_seen_at: docs.length ? docs.at(-1).published_at : cursor.last_seen_at, zero_results: links.length === 0 } }];"
+      }
+    },
+    {
+      "id": "save-senate",
+      "name": "Guardar Senado y cursor",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [430, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH payload AS (SELECT value AS doc FROM jsonb_array_elements($3::jsonb)),\ninserted AS (\n  INSERT INTO documents (body_id, source, source_id, source_url, file_url, title, published_at, modified_at, metadata)\n  SELECT $1::uuid, $2, doc->>'source_id', doc->>'source_url', doc->>'file_url', doc->>'title', (doc->>'published_at')::timestamptz, (doc->>'modified_at')::timestamptz, doc->'metadata'\n  FROM payload ON CONFLICT (body_id, source, source_id) DO UPDATE SET source_url = EXCLUDED.source_url, file_url = EXCLUDED.file_url, title = EXCLUDED.title\n  RETURNING (xmax = 0) AS was_inserted\n), cursor_update AS (\n  UPDATE source_cursors SET last_seen_at = GREATEST(last_seen_at, $4::timestamptz), last_seen_id = GREATEST(coalesce(last_seen_id,0), coalesce($5::bigint,0)),\n    last_success_at = CASE WHEN $6::boolean THEN last_success_at ELSE now() END,\n    last_error = CASE WHEN $6::boolean THEN 'El listado Joomla no devolvió enlaces; revisar markup' ELSE NULL END, updated_at = now()\n  WHERE body_id = $1::uuid AND source = $2\n)\nSELECT count(*)::int AS discovered, count(*) FILTER (WHERE was_inserted)::int AS inserted, $6::boolean AS zero_results FROM inserted;",
+        "options": { "queryReplacement": "={{ [$json.body_id, $json.source, JSON.stringify($json.documents), $json.last_seen_at, $json.last_seen_id, $json.zero_results] }}" }
+      }
+    }
+  ],
+  "connections": {
+    "Cada hora · Senado": { "main": [[{ "node": "Leer cursor Senado", "type": "main", "index": 0 }]] },
+    "Leer cursor Senado": { "main": [[{ "node": "Descargar listado Joomla", "type": "main", "index": 0 }]] },
+    "Descargar listado Joomla": { "main": [[{ "node": "Extraer enlaces PDF", "type": "main", "index": 0 }]] },
+    "Extraer enlaces PDF": { "main": [[{ "node": "Normalizar enlaces Senado", "type": "main", "index": 0 }]] },
+    "Normalizar enlaces Senado": { "main": [[{ "node": "Guardar Senado y cursor", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
+  "active": false,
+  "versionId": "8aeb78f1-7444-4382-b11d-95c7d2885400",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

@@ -1,0 +1,81 @@
+{
+  "name": "Congreso Watch · Digest diario",
+  "nodes": [
+    {
+      "id": "digest-trigger",
+      "name": "Diario 06:00",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-600, 0],
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 6 * * *" }] } }
+    },
+    {
+      "id": "digest-items",
+      "name": "Recopilar actividad diaria",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-360, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT b.id AS body_id, b.name AS body_name, CURRENT_DATE AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0;",
+        "options": {}
+      }
+    },
+    {
+      "id": "write-digest",
+      "name": "Redactar digest",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-120, 0],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [
+          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
+          { "name": "anthropic-version", "value": "2023-06-01" },
+          { "name": "content-type", "value": "application/json" }
+        ] },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5', max_tokens: 900, temperature: 0, system: 'Eres editor de un archivo legislativo colombiano. No inventes hechos y conserva el lenguaje procedimental exacto. Devuelve JSON válido sin markdown.', messages: [{ role: 'user', content: `Cuerpo: ${$json.body_name}. Actividad de las últimas 24 horas: ${JSON.stringify($json.items)}. Devuelve {\\\"title\\\":string,\\\"tl_dr\\\":string,\\\"highlights\\\":[{\\\"title\\\":string,\\\"why_it_matters\\\":string,\\\"url\\\":string}]}.` }] }) }}",
+        "options": { "timeout": 120000 }
+      }
+    },
+    {
+      "id": "parse-digest",
+      "name": "Validar digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [120, 0],
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "const base = $('Recopilar actividad diaria').item.json;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nlet digest;\ntry { digest = JSON.parse(raw); } catch { throw new Error(`Digest JSON inválido: ${raw.slice(0,200)}`); }\nreturn { json: { ...base, title: digest.title, tl_dr: digest.tl_dr, highlights: digest.highlights || [] } };"
+      }
+    },
+    {
+      "id": "save-digest",
+      "name": "Guardar digest",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [360, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO digests (body_id, digest_date, title, tl_dr, items) VALUES ($1::uuid, $2::date, $3, $4, $5::jsonb) ON CONFLICT (body_id, digest_date) DO UPDATE SET title = EXCLUDED.title, tl_dr = EXCLUDED.tl_dr, items = EXCLUDED.items RETURNING id, body_id, digest_date;",
+        "options": { "queryReplacement": "={{ [$json.body_id, $json.digest_date, $json.title, $json.tl_dr, JSON.stringify($json.highlights)] }}" }
+      }
+    }
+  ],
+  "connections": {
+    "Diario 06:00": { "main": [[{ "node": "Recopilar actividad diaria", "type": "main", "index": 0 }]] },
+    "Recopilar actividad diaria": { "main": [[{ "node": "Redactar digest", "type": "main", "index": 0 }]] },
+    "Redactar digest": { "main": [[{ "node": "Validar digest", "type": "main", "index": 0 }]] },
+    "Validar digest": { "main": [[{ "node": "Guardar digest", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
+  "active": false,
+  "versionId": "af26cac3-3b55-4fc9-b2a1-55039cf8cf87",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

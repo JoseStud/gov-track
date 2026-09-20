@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "targets": {
+    "/": {
+      "targetKind": "new-ui",
+      "projectId": "f3bd82d8-effa-4fc8-ad26-76c0da3c874f",
+      "activeDraftId": "880d7db7-1019-46ed-9994-95700adee974",
+      "designSystemPath": ".superdesign/design-system.md",
+      "referenceIds": [],
+      "contextFiles": [
+        ".superdesign/design-system.md"
+      ],
+      "fingerprints": {
+        ".superdesign/design-system.md": "d5e8bb1685760c185d2a0c67cec865a3877dcd9a8f77da866f621b86a60b164a"
+      },
+      "components": [],
+      "drafts": {
+        "880d7db7-1019-46ed-9994-95700adee974": {
+          "title": "Congreso Watch — Briefing Semanal",
+          "visualDirection": "activity-first technical minimalist civic briefing",
+          "currentVersion": 2
+        }
+      },
+      "updatedAt": "2026-09-20T19:57:13Z"
+    }
+  }
+}

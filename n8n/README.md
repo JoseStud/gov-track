@@ -1,0 +1,74 @@
+# n8n setup
+
+The workflows in `workflows/` are inactive on import. Import all seven JSON files, attach one Postgres credential to every Postgres node, configure the environment variables below, test each workflow manually, and only then activate the schedules.
+
+## Required n8n environment
+
+```env
+APP_USER_AGENT=CongresoWatch/0.1 (+https://your-domain.example/metodologia; mailto:contact@example.org)
+EXTRACTOR_URL=http://extractor:8099
+EXTRACTOR_API_KEY=use-the-same-secret-as-the-sidecar
+OCR_TEXT_THRESHOLD=500
+ANTHROPIC_API_KEY=...
+ANTHROPIC_MODEL=claude-sonnet-4-5
+ANTHROPIC_CLASSIFIER_MODEL=claude-haiku-4-5
+SENADO_AGENDA_URL=https://www.secretariasenado.gov.co/index.php/orden-del-dia-senado
+YOUTUBE_CHANNEL_CAMARA=
+YOUTUBE_CHANNEL_SENADO=
+YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR=
+YOUTUBE_CHANNEL_CONCEJO_CARTAGENA=
+NODE_FUNCTION_ALLOW_BUILTIN=crypto
+```
+
+`n8n` runs outside this Compose project. It must be able to reach Postgres and the extractor. If n8n runs in another Docker Compose stack, attach both stacks to a shared external network or use host-accessible URLs.
+
+## Credential
+
+Create one **Postgres** credential, for example `Congreso Watch Postgres`:
+
+- Host: `postgres` when n8n shares the Docker network; otherwise the database host.
+- Database: `congreso_watch`.
+- User/password: the values from the root `.env`.
+- SSL: off for the local Compose network; require SSL in production.
+
+Assign this credential to every node whose type is Postgres. No credential identifiers are embedded in the JSON so imports remain portable.
+
+## Workflows and activation order
+
+1. `wf-ingest-wp.json` — one workflow, three staggered schedules. The HTTP node paginates the WordPress REST feed and waits 1.1 seconds between pages.
+2. `wf-extract.json` — claims one PDF, hashes it, tries n8n extraction, sends short/empty results to OCR, then classifies the title. The `crypto` built-in is required by its Code node.
+3. `wf-summarize.json` — map/reduce structured Spanish summaries for documents and videos. Its uniqueness key prevents repeat model charges for the same input hash/model.
+4. `wf-bills.json` — derives project identities and procedural events and links agendas/actas into sessions.
+5. `wf-digest.json` — runs at 06:00 America/Bogota.
+6. `wf-ingest-senado.json` — isolated Joomla ingest. A zero-link run writes an error to `source_cursors`, which the web UI surfaces.
+7. `wf-ingest-video.json` — enable only after channel IDs have been resolved and entered.
+
+The JSON files default to timezone `America/Bogota` and are deliberately inactive.
+
+The exports use Postgres node version 2.7 because it correctly expands array-valued query parameters. Upgrade n8n before importing if that node version is unavailable in the instance.
+
+## YouTube channel IDs
+
+Use immutable channel IDs (`UC…`), not handles. Open each official channel, inspect its page source or YouTube RSS link, and enter the corresponding value. Leave an unresolved ID blank; that feed will be skipped.
+
+## First-run test
+
+Set the Asamblea cursor before running the WordPress workflow:
+
+```sql
+INSERT INTO source_cursors (body_id, source, last_seen_at)
+VALUES ('74f1b0dc-d3f6-47eb-8617-5f957c63d45d', 'wp-media', '2026-09-01T00:00:00Z')
+ON CONFLICT (body_id, source) DO UPDATE SET last_seen_at = EXCLUDED.last_seen_at;
+```
+
+Run each workflow manually and inspect executions. Re-run the chain: the expected result is no new document rows and no new summary row for an unchanged `(subject, model, input_sha256)` tuple.
+
+## Failure recovery
+
+Claims expire after 20–30 minutes, so a stopped execution becomes retryable. To release a specific item immediately:
+
+```sql
+UPDATE documents SET locked_at = NULL, locked_by = NULL WHERE id = '<uuid>';
+```
+
+Do not point the WordPress workflow at the Gaceta JSF app. That source is intentionally deferred.

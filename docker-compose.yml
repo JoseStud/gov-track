@@ -1,0 +1,60 @@
+name: congreso-watch
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-congreso_watch}
+      POSTGRES_USER: ${POSTGRES_USER:-congreso}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-congreso}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./db/migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-congreso} -d ${POSTGRES_DB:-congreso_watch}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  extractor:
+    build:
+      context: ./services/extractor
+    restart: unless-stopped
+    environment:
+      EXTRACTOR_API_KEY: ${EXTRACTOR_API_KEY:-change-me-too}
+      APP_USER_AGENT: ${APP_USER_AGENT:-CongresoWatch/0.1}
+      ALLOWED_DOWNLOAD_HOSTS: ${ALLOWED_DOWNLOAD_HOSTS:-camara.gov.co,secretariasenado.gov.co,asambleadebolivar.gov.co,concejodistritaldecartagena.gov.co,youtube.com,www.youtube.com,youtu.be,googlevideo.com}
+      MAX_DOWNLOAD_MB: ${MAX_DOWNLOAD_MB:-100}
+      OCR_TEXT_THRESHOLD: ${OCR_TEXT_THRESHOLD:-500}
+      WHISPER_MODEL: ${WHISPER_MODEL:-small}
+    ports:
+      - "8099:8099"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8099/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  web:
+    build:
+      context: ./web
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql://congreso:congreso@postgres:5432/congreso_watch}
+      NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
+    ports:
+      - "3000:3000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/ >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  postgres-data:

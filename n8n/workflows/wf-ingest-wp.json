@@ -1,0 +1,149 @@
+{
+  "name": "Congreso Watch · Ingesta WordPress",
+  "nodes": [
+    {
+      "id": "trigger-camara",
+      "name": "Cada hora · Cámara",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-900, -260],
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 * * * *" }] } }
+    },
+    {
+      "id": "trigger-asamblea",
+      "name": "Cada hora · Asamblea",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-900, 0],
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "10 * * * *" }] } }
+    },
+    {
+      "id": "trigger-concejo",
+      "name": "Cada hora · Concejo",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-900, 260],
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "20 * * * *" }] } }
+    },
+    {
+      "id": "config-camara",
+      "name": "Configurar Cámara",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-660, -260],
+      "parameters": { "assignments": { "assignments": [
+        { "id": "c-body", "name": "body_id", "type": "string", "value": "2e3f84bb-5dcc-47fa-af76-e90ad9e96ef1" },
+        { "id": "c-base", "name": "base_url", "type": "string", "value": "https://www.camara.gov.co" },
+        { "id": "c-source", "name": "source", "type": "string", "value": "wp-media" }
+      ] } }
+    },
+    {
+      "id": "config-asamblea",
+      "name": "Configurar Asamblea",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-660, 0],
+      "parameters": { "assignments": { "assignments": [
+        { "id": "a-body", "name": "body_id", "type": "string", "value": "74f1b0dc-d3f6-47eb-8617-5f957c63d45d" },
+        { "id": "a-base", "name": "base_url", "type": "string", "value": "https://asambleadebolivar.gov.co" },
+        { "id": "a-source", "name": "source", "type": "string", "value": "wp-media" }
+      ] } }
+    },
+    {
+      "id": "config-concejo",
+      "name": "Configurar Concejo",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-660, 260],
+      "parameters": { "assignments": { "assignments": [
+        { "id": "d-body", "name": "body_id", "type": "string", "value": "60f1f280-0d6e-4bd8-bc82-5098c27c65ad" },
+        { "id": "d-base", "name": "base_url", "type": "string", "value": "https://concejodistritaldecartagena.gov.co" },
+        { "id": "d-source", "name": "source", "type": "string", "value": "wp-media" }
+      ] } }
+    },
+    {
+      "id": "read-cursor",
+      "name": "Leer cursor",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [-390, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO source_cursors (body_id, source) VALUES ($1::uuid, $2) ON CONFLICT DO NOTHING;\nSELECT $1::uuid AS body_id, $2::text AS source, $3::text AS base_url, last_seen_at, last_seen_id FROM source_cursors WHERE body_id = $1::uuid AND source = $2;",
+        "options": { "queryReplacement": "={{ [$json.body_id, $json.source, $json.base_url] }}" }
+      }
+    },
+    {
+      "id": "fetch-media",
+      "name": "Descargar feed incremental",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-130, 0],
+      "parameters": {
+        "url": "={{ $json.base_url + '/wp-json/wp/v2/media' }}",
+        "sendQuery": true,
+        "queryParameters": { "parameters": [
+          { "name": "mime_type", "value": "application/pdf" },
+          { "name": "after", "value": "={{ new Date($json.last_seen_at).toISOString() }}" },
+          { "name": "orderby", "value": "date" },
+          { "name": "order", "value": "asc" },
+          { "name": "per_page", "value": "100" }
+        ] },
+        "sendHeaders": true,
+        "headerParameters": { "parameters": [{ "name": "User-Agent", "value": "={{ $env.APP_USER_AGENT }}" }] },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": { "parameters": [{ "type": "qs", "name": "page", "value": "={{ $pageCount + 1 }}" }] },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ $pageCount >= Number($response.headers['x-wp-totalpages'] || 1) }}",
+              "requestInterval": 1100
+            }
+          },
+          "response": { "response": { "fullResponse": true, "responseFormat": "json" } },
+          "timeout": 90000
+        }
+      }
+    },
+    {
+      "id": "normalize-media",
+      "name": "Normalizar lote",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [130, 0],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "const first = $('Leer cursor').first().json;\nconst media = $input.all().flatMap(i => Array.isArray(i.json.body) ? i.json.body : (Array.isArray(i.json) ? i.json : []));\nconst documents = media.map(m => ({\n  source_id: String(m.id),\n  source_url: m.link || m.source_url,\n  file_url: m.source_url,\n  title: (m.title?.rendered || m.slug || `PDF ${m.id}`).replace(/<[^>]+>/g, '').trim(),\n  published_at: m.date_gmt ? `${m.date_gmt}Z` : m.date,\n  modified_at: m.modified_gmt ? `${m.modified_gmt}Z` : m.modified,\n  metadata: { wp_slug: m.slug, media_type: m.media_type, mime_type: m.mime_type }\n})).filter(d => d.file_url);\nconst newest = documents.reduce((best, d) => !best || new Date(d.modified_at || d.published_at) > new Date(best.modified_at || best.published_at) ? d : best, null);\nreturn [{ json: { body_id: first.body_id, source: first.source, documents, last_seen_at: newest?.modified_at || first.last_seen_at, last_seen_id: newest ? Number(newest.source_id) : first.last_seen_id } }];"
+      }
+    },
+    {
+      "id": "upsert-documents",
+      "name": "Guardar documentos y cursor",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [400, 0],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH payload AS (SELECT value AS doc FROM jsonb_array_elements($3::jsonb)),\ninserted AS (\n  INSERT INTO documents (body_id, source, source_id, source_url, file_url, title, published_at, modified_at, metadata)\n  SELECT $1::uuid, $2, doc->>'source_id', doc->>'source_url', doc->>'file_url', doc->>'title',\n         (doc->>'published_at')::timestamptz, (doc->>'modified_at')::timestamptz, coalesce(doc->'metadata', '{}'::jsonb)\n  FROM payload\n  ON CONFLICT (body_id, source, source_id) DO UPDATE SET\n    source_url = EXCLUDED.source_url, file_url = EXCLUDED.file_url, title = EXCLUDED.title,\n    published_at = EXCLUDED.published_at, modified_at = EXCLUDED.modified_at, metadata = EXCLUDED.metadata\n  RETURNING (xmax = 0) AS was_inserted\n), cursor_update AS (\n  UPDATE source_cursors SET last_seen_at = GREATEST(last_seen_at, $4::timestamptz),\n    last_seen_id = GREATEST(coalesce(last_seen_id, 0), coalesce($5::bigint, 0)),\n    last_success_at = now(), last_error = NULL, updated_at = now()\n  WHERE body_id = $1::uuid AND source = $2\n)\nSELECT count(*)::int AS discovered, count(*) FILTER (WHERE was_inserted)::int AS inserted FROM inserted;",
+        "options": { "queryReplacement": "={{ [$json.body_id, $json.source, JSON.stringify($json.documents), $json.last_seen_at, $json.last_seen_id] }}" }
+      }
+    }
+  ],
+  "connections": {
+    "Cada hora · Cámara": { "main": [[{ "node": "Configurar Cámara", "type": "main", "index": 0 }]] },
+    "Cada hora · Asamblea": { "main": [[{ "node": "Configurar Asamblea", "type": "main", "index": 0 }]] },
+    "Cada hora · Concejo": { "main": [[{ "node": "Configurar Concejo", "type": "main", "index": 0 }]] },
+    "Configurar Cámara": { "main": [[{ "node": "Leer cursor", "type": "main", "index": 0 }]] },
+    "Configurar Asamblea": { "main": [[{ "node": "Leer cursor", "type": "main", "index": 0 }]] },
+    "Configurar Concejo": { "main": [[{ "node": "Leer cursor", "type": "main", "index": 0 }]] },
+    "Leer cursor": { "main": [[{ "node": "Descargar feed incremental", "type": "main", "index": 0 }]] },
+    "Descargar feed incremental": { "main": [[{ "node": "Normalizar lote", "type": "main", "index": 0 }]] },
+    "Normalizar lote": { "main": [[{ "node": "Guardar documentos y cursor", "type": "main", "index": 0 }]] }
+  },
+  "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
+  "active": false,
+  "versionId": "1017baa3-5a54-42fd-93c3-18c43153fc76",
+  "meta": { "templateCredsSetupCompleted": false },
+  "tags": []
+}

@@ -1,0 +1,92 @@
+# Workflow architecture
+
+n8n is the orchestration layer. Workflow exports live in [`n8n/workflows`](../n8n/workflows); they contain no credential identifiers and are inactive after import.
+
+## Workflow catalog
+
+| Workflow | Trigger/input | Primary writes | Failure boundary |
+|---|---|---|---|
+| `wf-ingest-wp` | Three staggered schedules | `documents`, `source_cursors`, `ingestion_runs` | Shared only by the three WordPress bodies |
+| `wf-ingest-senado` | Schedule and Joomla HTML | same ingest tables | Isolated from WordPress markup and pagination |
+| `wf-ingest-video` | YouTube RSS per configured channel | `videos` | A missing channel ID disables only that feed |
+| `wf-extract` | Claim `documents.status = new` | document text, hash, type, status | One claimed document per execution path |
+| `wf-summarize` | Extracted documents and transcribed videos | `summaries`, subject status | Idempotent per subject/model/input hash |
+| `wf-bills` | Classified stage-bearing documents | `bills`, `bill_events`, `sessions` | Derived data can be rebuilt from documents |
+| `wf-digest` | Daily 06:00 America/Bogota | `digests` | One body/date rollup |
+
+## Ingestion topology
+
+```mermaid
+flowchart LR
+    Schedules[Staggered schedules] --> WP[wf-ingest-wp]
+    Schedules --> Senado[wf-ingest-senado]
+    Schedules --> Video[wf-ingest-video]
+
+    WP --> Docs[(documents)]
+    Senado --> Docs
+    Video --> Videos[(videos)]
+
+    Docs --> Extract[wf-extract]
+    Extract --> Summarize[wf-summarize]
+    Videos --> Summarize
+    Extract --> Bills[wf-bills]
+    Summarize --> Digest[wf-digest]
+```
+
+## WordPress adapter
+
+One parameterized workflow serves Cámara, Asamblea, and Concejo. Each scheduled branch supplies its body ID and base URL, then:
+
+1. reads the `wp-media` cursor;
+2. requests PDF media ordered ascending after `last_seen_at`;
+3. follows WordPress pagination headers;
+4. waits at least 1.1 seconds between pages;
+5. upserts publication metadata by source identity;
+6. advances the cursor only after successful processing.
+
+This adapter relies on the WordPress REST contract rather than page HTML, reducing three site-specific scrapers to one source type.
+
+## Senado adapter
+
+The Senado workflow extracts `/orden-del-dia-senado/{id}-{slug}/file` links from the Joomla list. It is intentionally separate because HTML selectors are a brittle dependency. A zero-link run records an error rather than silently advancing the cursor.
+
+## Extraction and classification
+
+```mermaid
+flowchart TD
+    Claim[Claim new document] --> Download[Download PDF]
+    Download --> Native[Extract text in n8n]
+    Native --> Threshold{Text above threshold?}
+    Threshold -- yes --> Hash[Hash and persist]
+    Threshold -- no --> OCR[POST extractor /pdf-text]
+    OCR --> Hash
+    Hash --> Regex{Known title pattern?}
+    Regex -- yes --> Classify[Assign document type]
+    Regex -- no --> CheapModel[Fallback classifier]
+    Classify --> Relevance{Relevant?}
+    CheapModel --> Relevance
+    Relevance -- yes --> Ready[status = extracted]
+    Relevance -- no --> Skip[Keep extracted; no summary]
+```
+
+Regex classification recognizes orders of the day, actas, acuerdos, `P.A.`, ponencias, ordenanzas, and resoluciones. Administrative noise is stopped before summarization.
+
+## Work claiming and recovery
+
+The database is the queue. A processor selects an eligible record, assigns `locked_at` and `locked_by`, and then performs external work. Claims older than the configured operational window are eligible again; an operator can release a specific claim without deleting the record.
+
+This is an at-least-once execution model. Correctness comes from unique constraints and upserts, not from assuming a workflow executes exactly once.
+
+## Summarization
+
+Long content follows map/reduce chunking. The final Spanish JSON contains a concise summary plus structured themes, decisions, votes, mentioned projects, citations, and people. Before making a model call, the workflow checks the summary uniqueness key.
+
+The architecture treats summaries as derived, replaceable data. Original text, hashes, and URLs remain available independently.
+
+## Derived aggregates
+
+`wf-bills` converts document-title signals into stable project identities and dated events. `wf-digest` rolls recent activity into one daily record per body. Both are downstream of canonical documents and can be repaired or rebuilt without crawling sources again.
+
+## Version compatibility
+
+The exports target Postgres node version 2.7 because array-valued query replacements are used. The imported n8n instance must support that node version and permit the `crypto` built-in for the extraction Code node.

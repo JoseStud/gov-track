@@ -1,0 +1,161 @@
+import { Pool, type QueryResultRow } from "pg";
+import type { Activity, Agenda, BillMovement, Body, SourceStatus } from "./types";
+
+declare global {
+  var congresoPool: Pool | undefined;
+}
+
+function pool(): Pool {
+  const connectionString = process.env.DATABASE_URL;
+  if (!connectionString) throw new Error("DATABASE_URL is not configured");
+  if (!global.congresoPool) {
+    global.congresoPool = new Pool({
+      connectionString,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 5_000,
+    });
+  }
+  return global.congresoPool;
+}
+
+async function query<T extends QueryResultRow>(text: string, values: unknown[] = []): Promise<T[]> {
+  const result = await pool().query<T>(text, values);
+  return result.rows;
+}
+
+export async function getHomeData(): Promise<{
+  available: boolean;
+  activities: Activity[];
+  agendas: Agenda[];
+  bills: BillMovement[];
+  sources: SourceStatus[];
+}> {
+  try {
+    const [activities, agendas, bills, sources] = await Promise.all([
+      query<Activity>(`
+        SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
+               d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
+               s.tl_dr, s.bullets, s.entities
+        FROM documents d
+        JOIN bodies b ON b.id = d.body_id
+        LEFT JOIN LATERAL (
+          SELECT tl_dr, bullets, entities
+          FROM summaries
+          WHERE subject_type = 'document' AND subject_id = d.id
+          ORDER BY created_at DESC LIMIT 1
+        ) s ON true
+        WHERE d.status IN ('extracted', 'summarized') AND d.doc_type IS DISTINCT FROM 'irrelevant'
+        ORDER BY d.published_at DESC NULLS LAST, d.created_at DESC
+        LIMIT 16
+      `),
+      query<Agenda>(`
+        SELECT s.id, s.session_date, s.corporation, s.title,
+               b.slug AS body_slug, b.name AS body_name, d.file_url AS source_url
+        FROM sessions s
+        JOIN bodies b ON b.id = s.body_id
+        LEFT JOIN documents d ON d.id = s.agenda_document_id
+        WHERE s.session_date >= CURRENT_DATE
+        ORDER BY s.session_date ASC
+        LIMIT 6
+      `),
+      query<BillMovement>(`
+        SELECT p.id, p.numero, p.titulo, p.estado, p.last_movement_at,
+               b.slug AS body_slug, b.short_name AS body_short_name
+        FROM bills p JOIN bodies b ON b.id = p.body_id
+        ORDER BY p.last_movement_at DESC NULLS LAST
+        LIMIT 6
+      `),
+      query<SourceStatus>(`
+        SELECT b.slug, b.short_name,
+               max(c.last_success_at) AS last_success_at,
+               max(c.last_seen_at) AS last_seen_at,
+               max(c.last_error) FILTER (WHERE c.last_error IS NOT NULL) AS last_error,
+               count(d.id) FILTER (WHERE d.created_at >= now() - interval '24 hours')::int AS new_count
+        FROM bodies b
+        LEFT JOIN source_cursors c ON c.body_id = b.id
+        LEFT JOIN documents d ON d.body_id = b.id
+        GROUP BY b.id
+        ORDER BY CASE b.slug WHEN 'camara' THEN 1 WHEN 'senado' THEN 2 WHEN 'asamblea-bolivar' THEN 3 ELSE 4 END
+      `),
+    ]);
+    return { available: true, activities, agendas, bills, sources };
+  } catch (error) {
+    console.error("Unable to load homepage data", error);
+    return { available: false, activities: [], agendas: [], bills: [], sources: [] };
+  }
+}
+
+export async function getBody(slug: string): Promise<(Body & { documents: Activity[] }) | null> {
+  const bodies = await query<Body>(`SELECT * FROM bodies WHERE slug = $1`, [slug]);
+  if (!bodies[0]) return null;
+  const documents = await query<Activity>(`
+    SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
+           d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
+           s.tl_dr, s.bullets, s.entities
+    FROM documents d JOIN bodies b ON b.id = d.body_id
+    LEFT JOIN LATERAL (
+      SELECT tl_dr, bullets, entities FROM summaries
+      WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1
+    ) s ON true
+    WHERE b.slug = $1 AND d.doc_type IS DISTINCT FROM 'irrelevant'
+    ORDER BY d.published_at DESC NULLS LAST LIMIT 100
+  `, [slug]);
+  return { ...bodies[0], documents };
+}
+
+export async function getSession(id: string) {
+  const rows = await query(`
+    SELECT s.*, b.slug AS body_slug, b.name AS body_name,
+           ad.title AS agenda_title, ad.file_url AS agenda_url,
+           md.title AS minutes_title, md.file_url AS minutes_url,
+           v.title AS video_title, v.source_url AS video_url,
+           sm.tl_dr, sm.bullets, sm.entities
+    FROM sessions s JOIN bodies b ON b.id = s.body_id
+    LEFT JOIN documents ad ON ad.id = s.agenda_document_id
+    LEFT JOIN documents md ON md.id = s.minutes_document_id
+    LEFT JOIN videos v ON v.id = s.video_id
+    LEFT JOIN LATERAL (
+      SELECT tl_dr, bullets, entities FROM summaries
+      WHERE subject_type = 'session' AND subject_id = s.id ORDER BY created_at DESC LIMIT 1
+    ) sm ON true
+    WHERE s.id = $1::uuid
+  `, [id]);
+  return rows[0] ?? null;
+}
+
+export async function getBill(numero: string) {
+  const rows = await query(`
+    SELECT p.*, b.slug AS body_slug, b.name AS body_name,
+      coalesce(jsonb_agg(jsonb_build_object(
+        'id', e.id, 'event_date', e.event_date, 'stage', e.stage,
+        'description', e.description, 'document_id', e.document_id,
+        'document_title', d.title, 'document_url', d.file_url
+      ) ORDER BY e.event_date DESC) FILTER (WHERE e.id IS NOT NULL), '[]'::jsonb) AS events
+    FROM bills p JOIN bodies b ON b.id = p.body_id
+    LEFT JOIN bill_events e ON e.bill_id = p.id
+    LEFT JOIN documents d ON d.id = e.document_id
+    WHERE lower(p.numero) = lower($1)
+    GROUP BY p.id, b.slug, b.name
+    LIMIT 1
+  `, [numero]);
+  return rows[0] ?? null;
+}
+
+export async function searchDocuments(term: string): Promise<Activity[]> {
+  if (!term.trim()) return [];
+  return query<Activity>(`
+    SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
+           d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
+           s.tl_dr, s.bullets, s.entities
+    FROM documents d JOIN bodies b ON b.id = d.body_id
+    LEFT JOIN LATERAL (
+      SELECT tl_dr, bullets, entities FROM summaries
+      WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1
+    ) s ON true
+    WHERE d.search_vector @@ websearch_to_tsquery('public.spanish_unaccent', $1)
+    ORDER BY ts_rank_cd(d.search_vector, websearch_to_tsquery('public.spanish_unaccent', $1)) DESC,
+             d.published_at DESC NULLS LAST
+    LIMIT 100
+  `, [term]);
+}
