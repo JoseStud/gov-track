@@ -1,5 +1,5 @@
 import { Pool, type QueryResultRow } from "pg";
-import type { Activity, Agenda, BillMovement, Body, SourceStatus } from "./types";
+import type { Activity, Agenda, BillMovement, Body, PipelineHealth, SourceStatus } from "./types";
 
 declare global {
   var congresoPool: Pool | undefined;
@@ -30,9 +30,10 @@ export async function getHomeData(): Promise<{
   agendas: Agenda[];
   bills: BillMovement[];
   sources: SourceStatus[];
+  health: PipelineHealth;
 }> {
   try {
-    const [activities, agendas, bills, sources] = await Promise.all([
+    const [activities, agendas, bills, sources, health] = await Promise.all([
       query<Activity>(`
         SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
                d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
@@ -78,11 +79,32 @@ export async function getHomeData(): Promise<{
         GROUP BY b.id
         ORDER BY CASE b.slug WHEN 'camara' THEN 1 WHEN 'senado' THEN 2 WHEN 'asamblea-bolivar' THEN 3 ELSE 4 END
       `),
+      // Pipeline health. A backlog that grows without bound and a row that has gone
+      // terminal are both invisible otherwise: neither appears anywhere in the site.
+      query<PipelineHealth>(`
+        WITH work AS (
+          SELECT status, attempts, published_at FROM documents
+          UNION ALL
+          SELECT status, attempts, published_at FROM videos
+        )
+        SELECT
+          count(*) FILTER (WHERE status IN ('new', 'extracted'))::int AS pending,
+          count(*) FILTER (WHERE status = 'failed')::int AS failed,
+          count(*) FILTER (WHERE status <> 'failed' AND attempts >= 2)::int AS stuck,
+          min(published_at) FILTER (WHERE status IN ('new', 'extracted')) AS oldest_pending_at
+        FROM work
+      `),
     ]);
-    return { available: true, activities, agendas, bills, sources };
+    return {
+      available: true, activities, agendas, bills, sources,
+      health: health[0] ?? { pending: 0, failed: 0, stuck: 0, oldest_pending_at: null },
+    };
   } catch (error) {
     console.error("Unable to load homepage data", error);
-    return { available: false, activities: [], agendas: [], bills: [], sources: [] };
+    return {
+      available: false, activities: [], agendas: [], bills: [], sources: [],
+      health: { pending: 0, failed: 0, stuck: 0, oldest_pending_at: null },
+    };
   }
 }
 

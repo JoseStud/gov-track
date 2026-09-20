@@ -8,7 +8,7 @@ import { getHomeData } from "@/lib/db";
 export const dynamic = "force-dynamic";
 
 export default async function HomePage() {
-  const { available, activities, agendas, bills, sources } = await getHomeData();
+  const { available, activities, agendas, bills, sources, health } = await getHomeData();
   const lead = activities[0];
   const briefs = activities.slice(1, 3);
 
@@ -135,6 +135,19 @@ export default async function HomePage() {
               </span>
             </Link>
           )) : <p className="muted-copy">Sin conexión a las fuentes.</p>}
+          {available && (health.pending > 0 || health.failed > 0 || health.stuck > 0) && (
+            <div className="pipeline-health">
+              <p className="eyebrow">PROCESAMIENTO</p>
+              <dl>
+                <div><dt>En cola</dt><dd>{health.pending}</dd></div>
+                <div className={health.stuck ? "is-warning" : undefined}><dt>Reintentando</dt><dd>{health.stuck}</dd></div>
+                <div className={health.failed ? "is-error" : undefined}><dt>Detenidos</dt><dd>{health.failed}</dd></div>
+              </dl>
+              {health.oldest_pending_at && (
+                <small>Más antiguo en cola: {formatRelative(health.oldest_pending_at)}</small>
+              )}
+            </div>
+          )}
         </aside>
       </section>
     </main>

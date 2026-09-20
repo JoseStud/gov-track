@@ -52,3 +52,10 @@ export type SourceStatus = {
   last_error: string | null;
   new_count: number;
 };
+
+export type PipelineHealth = {
+  pending: number;
+  failed: number;
+  stuck: number;
+  oldest_pending_at: string | null;
+};
