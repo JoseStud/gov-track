@@ -17,13 +17,14 @@
       "position": [-360, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT b.id AS body_id, b.name AS body_name, CURRENT_DATE AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0;",
+        "query": "SELECT b.id AS body_id, b.name AS body_name, CURRENT_DATE AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0 AND NOT model_cooling_down();",
         "options": {}
       }
     },
     {
       "id": "write-digest",
       "name": "Redactar digest",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [-120, 0],
@@ -49,6 +50,7 @@
     {
       "id": "parse-digest",
       "name": "Validar digest",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [120, 0],
@@ -60,21 +62,40 @@
     {
       "id": "save-digest",
       "name": "Guardar digest",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [360, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "INSERT INTO digests (body_id, digest_date, title, tl_dr, items) VALUES ($1::uuid, $2::date, $3, $4, $5::jsonb) ON CONFLICT (body_id, digest_date) DO UPDATE SET title = EXCLUDED.title, tl_dr = EXCLUDED.tl_dr, items = EXCLUDED.items RETURNING id, body_id, digest_date;",
+        "query": "SELECT model_call_succeeded('anthropic');\nINSERT INTO digests (body_id, digest_date, title, tl_dr, items) VALUES ($1::uuid, $2::date, $3, $4, $5::jsonb) ON CONFLICT (body_id, digest_date) DO UPDATE SET title = EXCLUDED.title, tl_dr = EXCLUDED.tl_dr, items = EXCLUDED.items RETURNING id, body_id, digest_date;",
         "options": { "queryReplacement": "={{ [$json.body_id, $json.digest_date, $json.title, $json.tl_dr, JSON.stringify($json.highlights)] }}" }
+      }
+    },
+    {
+      "id": "digest-fail",
+      "name": "Registrar fallo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        420,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- The digest has no claimed row to charge, so a failure only has to be visible and,\n-- when it is a rate limit, advance the provider breaker.\nINSERT INTO ingestion_runs (workflow, body_id, started_at, finished_at, status, error_message)\nVALUES ('wf-digest', $1::uuid, now(), now(), 'error', left($2, 2000));\n\nSELECT model_rate_limited('anthropic', left($2, 2000)) WHERE $3::boolean;",
+        "options": {
+          "queryReplacement": "={{ [(() => { try { return $('Recopilar actividad diaria').item.json.body_id } catch (e) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })()] }}"
+        }
       }
     }
   ],
   "connections": {
     "Diario 06:00": { "main": [[{ "node": "Recopilar actividad diaria", "type": "main", "index": 0 }]] },
     "Recopilar actividad diaria": { "main": [[{ "node": "Redactar digest", "type": "main", "index": 0 }]] },
-    "Redactar digest": { "main": [[{ "node": "Validar digest", "type": "main", "index": 0 }]] },
-    "Validar digest": { "main": [[{ "node": "Guardar digest", "type": "main", "index": 0 }]] }
+    "Redactar digest": { "main": [[{"node": "Validar digest", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Validar digest": { "main": [[{"node": "Guardar digest", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Guardar digest": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,

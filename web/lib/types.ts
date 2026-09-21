@@ -58,4 +58,5 @@ export type PipelineHealth = {
   failed: number;
   stuck: number;
   oldest_pending_at: string | null;
+  model_cooldown_until: string | null;
 };

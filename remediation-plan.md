@@ -83,11 +83,13 @@ From `wiki/Quality-Attributes.md`, all eight items, actually executed:
    before anything is exposed, along with the rest of
    [CW-12](open-issues.md)/[CW-14](open-issues.md)/[CW-15](open-issues.md), which this
    plan did not touch.
-3. **No backoff against the model provider.** Observed live during this assessment: a
-   burst of classifier calls hit a provider 429, and `retryOnFail` retried into the
-   quota wall three times, five seconds apart, then burned one of three attempts. The
-   same shape as [CW-39](open-issues.md) but for the model API. A 429 should back off,
-   not consume a life.
+3. ~~**No backoff against the model provider.**~~ **Fixed** — see
+   [CW-40](open-issues.md). A rate limit no longer consumes an attempt, a shared circuit
+   breaker in `model_provider_state` gates every model-calling claim query with a
+   doubling cooldown capped at 30 minutes, and the cooldown is visible on the homepage.
+   Verified against a provider returning real 429s: 15 documents failed by rate limits
+   across two runs consumed **0 attempts**, and **0** documents were claimed while the
+   breaker was open.
 4. **[CW-21](open-issues.md), the model identifiers, is still open on purpose.** The
    model string is part of the `summaries` uniqueness key, so changing it re-summarizes
    the whole archive at full cost. Budget it deliberately.

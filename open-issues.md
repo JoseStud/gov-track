@@ -6,7 +6,7 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 14 critical · 6 structural · 4 security · 15 minor.
+**Summary of counts:** 15 critical · 6 structural · 4 security · 15 minor.
 
 **Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
 `fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
@@ -51,6 +51,7 @@ severity *downward*.
   - [CW-33 — The title classifier fails closed, deleting documents silently](#cw-33--the-title-classifier-fails-closed-deleting-documents-silently)
   - [CW-35 — Cold-start ingestion cannot complete, and retries forever](#cw-35--cold-start-ingestion-cannot-complete-and-retries-forever) ▸
   - [CW-36 — The video RSS parser has never worked](#cw-36--the-video-rss-parser-has-never-worked) ▸
+  - [CW-40 — A provider rate limit permanently fails good documents](#cw-40--a-provider-rate-limit-permanently-fails-good-documents) ▸
 - [Structural](#structural)
 - [Security](#security)
 - [Minor](#minor)
@@ -916,6 +917,59 @@ resolving the feed config through `itemMatching()`, since the HTTP node replaces
 item json with `{ rss }`. After the fix, 45 videos were ingested across three channels
 on the first run. The Asamblea de Bolívar channel returned 0, confirming
 [CW-29](#cw-29--the-asamblea-de-bolívar-channel-is-empty).
+
+---
+
+### CW-40 — A provider rate limit permanently fails good documents
+
+**Severity:** critical · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **FIXED**
+
+**▸ Measured.** A model-provider 429 is a statement about the account, not about the row
+being processed. The pipeline treated it as the latter. `retryOnFail` retried three
+times five seconds apart — entirely inside the provider's rate-limit window — and then
+the error output consumed one of the row's three attempts. Three rate-limit events, and
+a perfectly good document is marked `failed` forever.
+
+Rate limits arrive in bursts, so three in a row is the ordinary case rather than bad
+luck. Observed live: a batch of classifier calls hit a provider quota and **every
+document in the batch lost an attempt to it**, none of them for any reason to do with
+the document.
+
+There was also no backoff of any kind. Each tick claimed a fresh batch and sent it at a
+provider that had already said no, which is the same impoliteness
+[CW-39](#cw-39--video-ingest-has-no-throttle-and-trips-youtube-bot-detection) describes
+for YouTube, aimed at a metered API.
+
+**Fix.** Applied as `005_model_backoff.sql` plus workflow changes, in three parts:
+
+1. **A rate limit no longer costs an attempt.** `Registrar fallo` classifies the error —
+   HTTP 429/529/503, or a body matching rate-limit/quota/overloaded — and hands back the
+   attempt taken at claim time, releasing the lease so the row is retried normally.
+   Non-rate-limit failures are unchanged and still go terminal at three.
+2. **The backoff is account-wide, because the limit is.** `model_provider_state` is a
+   shared circuit breaker: each consecutive rate-limit event doubles `cooldown_until`
+   (1 → 2 → 4 … capped at 30 minutes), and every claim query in the three model-calling
+   workflows is gated on `NOT model_cooling_down()`. While the breaker is open the
+   pipeline idles instead of hammering.
+3. **A successful model call clears it.** With one correction found in testing: the
+   first version cleared the breaker in `Guardar extracción`, which also runs for the
+   many documents typed by regex that never call the model at all. The regex path was
+   therefore cancelling a cooldown the classifier had just opened. The reset is now
+   conditional on the item having actually gone through the classifier.
+
+Verified end to end against a provider returning real 429s:
+
+| | |
+|---|---|
+| Documents failed by a rate limit | 7, then 8 on a second run |
+| Attempts consumed by those failures | **0 of 15** |
+| Breaker after 7 consecutive events | open, backoff capped at 30 minutes |
+| Documents claimed while the breaker was open | **0** |
+| Non-rate-limit failure at `attempts = 3` | still goes terminal |
+
+The cooldown is surfaced on the homepage next to the backlog, so an operator can tell
+"the queue is not moving" apart from "the queue is not moving because the provider is
+throttling us".
 
 ---
 

@@ -109,6 +109,7 @@ button, input { font: inherit; }
 .pipeline-health dd { margin: 0; font: 700 18px var(--display); font-variant-numeric: tabular-nums; }
 .pipeline-health .is-warning dd { color: var(--forest); }
 .pipeline-health .is-error dd { color: var(--coral); }
+.pipeline-health small.cooldown { color: var(--coral); }
 .pipeline-health small { display: block; margin-top: 12px; color: var(--muted); font: 500 10px var(--mono); text-transform: uppercase; }
 
 .empty-state { margin: 20px 0; padding: 24px; border: 1px dashed var(--hairline); }
