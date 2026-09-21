@@ -17,7 +17,7 @@
       "position": [-360, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT b.id AS body_id, b.name AS body_name, CURRENT_DATE AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0 AND NOT provider_cooling_down('anthropic');",
+        "query": "SELECT b.id AS body_id, b.name AS body_name, CURRENT_DATE AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0 AND NOT provider_cooling_down('llm');",
         "options": {}
       }
     },
@@ -33,17 +33,14 @@
       "waitBetweenTries": 5000,
       "parameters": {
         "method": "POST",
-        "url": "https://api.anthropic.com/v1/messages",
+        "url": "={{ $env.LLM_BASE_URL ? $env.LLM_BASE_URL.replace(/\\/+$/, '') + '/chat/completions' : 'https://api.anthropic.com/v1/messages' }}",
         "sendHeaders": true,
-        "headerParameters": { "parameters": [
-          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
-          { "name": "anthropic-version", "value": "2023-06-01" },
-          { "name": "content-type", "value": "application/json" }
-        ] },
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ JSON.stringify($env.LLM_BASE_URL ? { 'content-type': 'application/json', authorization: 'Bearer ' + ($env.LLM_API_KEY || 'none') } : { 'content-type': 'application/json', 'x-api-key': $env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }) }}",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
-        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_MODEL || 'claude-sonnet-4-5', max_tokens: 900, temperature: 0, system: 'Eres editor de un archivo legislativo colombiano. No inventes hechos y conserva el lenguaje procedimental exacto. Devuelve JSON válido sin markdown.', messages: [{ role: 'user', content: `Cuerpo: ${$json.body_name}. Actividad de las últimas 24 horas: ${JSON.stringify($json.items)}. Devuelve {\\\"title\\\":string,\\\"tl_dr\\\":string,\\\"highlights\\\":[{\\\"title\\\":string,\\\"why_it_matters\\\":string,\\\"url\\\":string}]}.` }] }) }}",
+        "body": "={{ (() => { const openai = Boolean($env.LLM_BASE_URL); const system = 'Eres editor de un archivo legislativo colombiano. No inventes hechos y conserva el lenguaje procedimental exacto. Devuelve JSON válido sin markdown.'; const user = `Cuerpo: ${$json.body_name}. Actividad de las últimas 24 horas: ${JSON.stringify($json.items)}. Devuelve {\"title\":string,\"tl_dr\":string,\"highlights\":[{\"title\":string,\"why_it_matters\":string,\"url\":string}]}.`; const model = openai ? $env.LLM_MODEL : ($env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'); if (!model) throw new Error('LLM_BASE_URL definido pero falta LLM_MODEL'); const common = { model, max_tokens: 900, temperature: 0 }; return JSON.stringify(openai ? { ...common, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] } : { ...common, system, messages: [{ role: 'user', content: user }] }); })() }}",
         "options": { "timeout": 120000 }
       }
     },
@@ -56,7 +53,7 @@
       "position": [120, 0],
       "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "const base = $('Recopilar actividad diaria').item.json;\nconst stop = $json.stop_reason;\nconst raw = String($json.content?.[0]?.text || '').replace(/^```(?:json)?|```$/g, '').trim();\nif (stop === 'max_tokens') {\n  throw new Error(`Digest truncado en max_tokens tras ${raw.length} caracteres`);\n}\nlet digest;\ntry { digest = JSON.parse(raw); } catch {\n  throw new Error(`Digest JSON invalido (stop_reason=${stop}, ${raw.length} caracteres), final: ...${raw.slice(-200)}`);\n}\nreturn { json: { ...base, title: digest.title, tl_dr: digest.tl_dr, highlights: digest.highlights || [] } };"
+        "jsCode": "const base = $('Recopilar actividad diaria').item.json;\n// One response shape for every provider. Anthropic answers with content[0].text and\n// stop_reason; OpenAI-compatible providers (Groq, Cerebras, koboldcpp) answer with\n// choices[0].message.content and finish_reason. Normalising here is what lets a single\n// LLM_BASE_URL switch providers without editing any of the parsing below.\nconst choice = $json.choices?.[0];\nconst stop = choice ? choice.finish_reason : $json.stop_reason;\nconst truncated = stop === 'max_tokens' || stop === 'length';\n// koboldcpp answers 200 OK with finish_reason=error and an empty body once its Vulkan\n// context is lost -- observed here on an RX 6600 at the default prefill batch size.\n// Without this branch it reads as a parse failure and retries against a GPU that\n// cannot recover until the process restarts.\nif (stop === 'error') {\n  throw new Error('El proveedor devolvio finish_reason=error sin contenido (motor caido)');\n}\nconst answer = String(choice ? (choice.message?.content ?? '') : ($json.content?.[0]?.text ?? ''));\nconst usage = $json.usage || {};\nconst usedTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0)\n  + Number(usage.output_tokens ?? usage.completion_tokens ?? 0);\nconst raw = answer.replace(/^```(?:json)?|```$/g, '').trim();\nif (truncated) {\n  throw new Error(`Digest truncado (stop=${stop}) tras ${raw.length} caracteres`);\n}\nlet digest;\ntry { digest = JSON.parse(raw); } catch {\n  throw new Error(`Digest JSON invalido (stop_reason=${stop}, ${raw.length} caracteres), final: ...${raw.slice(-200)}`);\n}\nreturn { json: { ...base, title: digest.title, tl_dr: digest.tl_dr, highlights: digest.highlights || [] } };"
       }
     },
     {
@@ -68,7 +65,7 @@
       "position": [360, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT provider_call_succeeded('anthropic');\nINSERT INTO digests (body_id, digest_date, title, tl_dr, items) VALUES ($1::uuid, $2::date, $3, $4, $5::jsonb) ON CONFLICT (body_id, digest_date) DO UPDATE SET title = EXCLUDED.title, tl_dr = EXCLUDED.tl_dr, items = EXCLUDED.items RETURNING id, body_id, digest_date;",
+        "query": "SELECT provider_call_succeeded('llm');\nINSERT INTO digests (body_id, digest_date, title, tl_dr, items) VALUES ($1::uuid, $2::date, $3, $4, $5::jsonb) ON CONFLICT (body_id, digest_date) DO UPDATE SET title = EXCLUDED.title, tl_dr = EXCLUDED.tl_dr, items = EXCLUDED.items RETURNING id, body_id, digest_date;",
         "options": { "queryReplacement": "={{ [$json.body_id, $json.digest_date, $json.title, $json.tl_dr, JSON.stringify($json.highlights)] }}" }
       }
     },
@@ -83,7 +80,7 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- The digest has no claimed row to charge, so a failure only has to be visible and,\n-- when it is a rate limit, advance the provider breaker.\nINSERT INTO ingestion_runs (workflow, body_id, started_at, finished_at, status, error_message)\nVALUES ('wf-digest', $1::uuid, now(), now(), 'error', left($2, 2000));\n\nSELECT provider_rate_limited('anthropic', left($2, 2000)) WHERE $3::boolean;",
+        "query": "-- The digest has no claimed row to charge, so a failure only has to be visible and,\n-- when it is a rate limit, advance the provider breaker.\nINSERT INTO ingestion_runs (workflow, body_id, started_at, finished_at, status, error_message)\nVALUES ('wf-digest', $1::uuid, now(), now(), 'error', left($2, 2000));\n\nSELECT provider_rate_limited('llm', left($2, 2000)) WHERE $3::boolean;",
         "options": {
           "queryReplacement": "={{ [(() => { try { return $('Recopilar actividad diaria').item.json.body_id } catch (e) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })()] }}"
         }

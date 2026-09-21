@@ -442,3 +442,85 @@ chosen to expire just inside `wf-ingest-video`'s 1800000 ms node timeout so the
 extractor returns a real 504 rather than having the caller give up on it. Both belong in
 `.env` for a real deployment. There is no `.env` in this working tree, so the stack is
 running on the Compose defaults — including `EXTRACTOR_API_KEY=change-me-too`.
+
+---
+
+## Provider portability (2026-09-20, follow-up)
+
+Prompted by a shortlist of free providers — Groq, Cerebras, and "look for local
+koboldcpp". koboldcpp was found installed at `~/koboldcpp` with Gemma 4 26B-A4B q4_0, not
+running.
+
+The shortlist could not be acted on as-is. All four model calls were welded to the
+Anthropic request and response shape across eight places, so "use Groq instead" meant
+eight coordinated edits with nothing to catch a mismatch. That is the same weld that made
+the Gemini free-tier exhaustion during the CW-40 work unrecoverable in the moment. So the
+portability came first ([CW-42](open-issues.md#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape)),
+and the provider choice became a variable rather than a rewrite.
+
+`LLM_BASE_URL` empty keeps Anthropic exactly as it was; set, it sends OpenAI
+`chat/completions` to Groq, Cerebras or a local engine. One variable, because two
+half-configured ones is the failure mode worth designing out. Migration
+`007_llm_provider_key.sql` re-keys the breaker row from `anthropic` to `llm` — the role,
+not the vendor — carrying any live cooldown across so a switch cannot hand the new
+provider a free pass.
+
+### What the measurement changed
+
+The intent was to move the pipeline to a free provider. What the numbers support is
+moving *half* of it:
+
+| Call site | Prompt | koboldcpp result |
+|---|---|---|
+| `Clasificar título económico` | ~60 tokens | 10/10 correct, 2.1s avg |
+| `Resumir fragmento` | 4,185 tokens | 321s, still hit the token ceiling |
+
+The classifier is the high-volume call and it runs free, unmetered, and correctly on
+hardware already sitting idle. The summariser is 2.7x past the 120s timeout these nodes
+ship with, on a chunk that is not unusually large — and that is before the RAM question:
+koboldcpp holds ~14 GB on a 31 GB box that also runs the extractor's Whisper path.
+
+Splitting them is not possible today — `LLM_BASE_URL` moves all four nodes together —
+and is filed as [CW-41](open-issues.md#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity)
+rather than bolted on, because a real split also needs a second breaker key: a local
+engine's failures should not pause hosted summarisation.
+
+Groq and Cerebras are configured but **unverified**. Both need an account key that does
+not exist on this machine, and no key was requested. What is verified is the shape they
+will be called with.
+
+### Two hazards the local engine exposed
+
+- The first 4,181-token prompt **wedged the GPU** at koboldcpp's default prefill batch
+  size (`radv/amdgpu: The CS has been cancelled because the context is lost`). The kernel
+  reset the ring; the Vulkan context stayed gone for the life of the process.
+  `--blasbatchsize 256` avoided it, and the small classifier prompts never triggered it.
+- **A wedged engine answers HTTP 200** with `finish_reason=error` and an empty body. No
+  error status, nothing for `retryOnFail` or the breaker to react to, and every later
+  request answers identically until the process restarts. Previously this surfaced as
+  "JSON invalido" — which reads like a prompt problem and invites exactly the wrong fix.
+  The parsers now name it.
+
+### Verification
+
+`wf-extract` ran end to end in n8n 2.38.7 against local koboldcpp and classified a real
+document through the OpenAI path — `doc_type = irrelevant`, breaker untouched, attempts
+reset. That also confirms `specifyHeaders: "json"` works in this n8n version, which is
+what lets the header set switch cleanly instead of sending both vendors' headers with one
+side blanked.
+
+The Anthropic branch cannot be exercised without a key. It is covered instead by two new
+dependency-free test files — the first automated tests over the workflow JSON in this
+repo:
+
+- `n8n/tests/provider-request.test.js` — evaluates the shipped `url` / `jsonHeaders` /
+  `body` expressions under Anthropic, an OpenAI-compatible provider, and a misconfigured
+  one, and asserts the two working branches send the **same** prompt, `max_tokens` and
+  `temperature`. That equivalence is the whole safety property of the switch.
+- `n8n/tests/provider-response.test.js` — runs the four parsers against both response
+  shapes, both spellings of truncation, a wedged engine, an empty answer and a two-label
+  answer.
+
+60 request assertions and 23 parser assertions, all passing. Migration 007 was applied
+twice against the live database to confirm idempotency, with a live cooldown seeded
+beforehand to confirm it carries across the rename.

@@ -6,13 +6,13 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 15 critical · 6 structural · 4 security · 15 minor.
+**Summary of counts:** 15 critical · 6 structural · 4 security · 17 minor.
 
 **Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
 `fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
 what was verified, and what deliberately was not. Addressed there:
 CW-01, CW-02, CW-05, CW-06, CW-13, CW-24, CW-25, CW-31, CW-32, CW-33, CW-34, CW-35,
-CW-36, CW-37, CW-38, CW-39, CW-40. Everything else
+CW-36, CW-37, CW-38, CW-39, CW-40, CW-42. Everything else
 in this document is still open. Two caveats carried over from that work: no change
 inside an n8n workflow has been executed, because n8n runs outside this Compose
 project; and CW-21 was left alone on purpose, because changing the model string
@@ -62,6 +62,9 @@ severity *downward*.
   - [CW-31 — No way to force or redo a transcription](#cw-31--no-way-to-force-or-redo-a-transcription)
   - [CW-32 — `stop_reason` is never checked, and the error message misdirects](#cw-32--stop_reason-is-never-checked-and-the-error-message-misdirects)
   - [CW-34 — A reduce-step failure discards every paid map call](#cw-34--a-reduce-step-failure-discards-every-paid-map-call)
+  - [CW-39 — Video ingest has no throttle and trips YouTube bot detection](#cw-39--video-ingest-has-no-throttle-and-trips-youtube-bot-detection) ▸
+  - [CW-41 — The provider switch is all-or-nothing, which is the wrong granularity](#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity) ▸
+  - [CW-42 — The pipeline was welded to one vendor's API shape](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape) ▸
 - [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
 - [Appendix B — What is working well](#appendix-b--what-is-working-well)
 - [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
@@ -1799,6 +1802,98 @@ One incidental observation: the longest transcript pulled in these runs was **17
 characters**, against the 192,000-character ceiling in
 [CW-03](#cw-03--long-documents-are-silently-truncated-at-192k-chars). That is closer to
 the cap than anything in Appendix C saw, and narrows the margin that finding rested on.
+
+---
+
+### CW-41 — The provider switch is all-or-nothing, which is the wrong granularity
+
+**Severity:** minor · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **OPEN**
+
+The four model calls now switch provider together on `LLM_BASE_URL` (see
+[CW-42](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape)). That is the right
+default, but measurement says the two call sites want different providers.
+
+**▸ Measured**, Gemma 4 26B-A4B q4_0 under koboldcpp on this machine (Ryzen 5 5600G,
+RX 6600 8 GB):
+
+| Call site | Prompt size | Result |
+|---|---|---|
+| `Clasificar título económico` | ~60 tokens | **10/10 correct**, 2.1s avg |
+| `Resumir fragmento` | 4,185 tokens | **321s**, and still hit the token ceiling |
+
+The classifier is the high-volume call and it runs free, unmetered and correctly on
+hardware that is already sitting there — including the accented `resolución` case from
+[CW-33](#cw-33--the-title-classifier-fails-closed-deleting-documents-silently). The
+summariser is 2.7x over the 120s `options.timeout` these nodes ship with, on a chunk that
+is not unusually large. Splitting them is worth real money on a free tier with a daily
+token cap; today it requires hand-editing three nodes to a second base URL.
+
+**Fix.** A second pair of variables — say `LLM_CLASSIFIER_BASE_URL` /
+`LLM_CLASSIFIER_API_KEY` — falling back to `LLM_BASE_URL` when unset, so the classifier
+can be pointed at a local engine independently. The request expression already branches on
+provider shape; it only needs to read a different variable. Note that the breaker is
+keyed `llm` for the whole pipeline (migration `007_llm_provider_key.sql`), so a genuine
+split would want a second key rather than letting a local engine's failures pause hosted
+summarisation.
+
+**Two hazards found while measuring, both already handled in the parsers:**
+
+- At koboldcpp's default prefill batch size, the first 4,181-token prompt **wedged the
+  GPU**: `radv/amdgpu: The CS has been cancelled because the context is lost` /
+  `ggml_vulkan: device lost on Vulkan0`. The kernel recovered the ring, but the Vulkan
+  context was gone for the life of the process. `--blasbatchsize 256` avoided it. The
+  small classifier prompts never triggered it.
+- **A wedged engine answers HTTP 200**, with `finish_reason=error` and an empty body — no
+  error status, nothing for a retry policy or the breaker to react to. Every subsequent
+  request answers the same way until the process restarts. The parsers now name that case
+  explicitly; before, it surfaced as "JSON invalido", which reads like a prompt problem
+  and invites exactly the wrong fix.
+
+---
+
+### CW-42 — The pipeline was welded to one vendor's API shape
+
+**Severity:** minor · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **FIXED**
+
+All four model calls hardcoded `https://api.anthropic.com/v1/messages`, the `x-api-key` /
+`anthropic-version` header pair, the `system`-as-top-level-field request shape, and
+`content[0].text` / `stop_reason` on the way back. Changing providers meant editing eight
+places and getting all eight consistent, with nothing to catch a mismatch.
+
+This is not a portability nicety. It is what made the free-tier exhaustion during the
+CW-40 work unrecoverable in the moment: there was no way to fail over to another provider
+without editing the workflows.
+
+**Fix.** Applied. One variable decides:
+
+- `LLM_BASE_URL` **empty** → Anthropic, byte-identical to before.
+- `LLM_BASE_URL` **set** → OpenAI `chat/completions` against Groq, Cerebras, a local
+  koboldcpp, or anything else that speaks that dialect, with `Bearer $LLM_API_KEY`.
+  `LLM_MODEL` becomes required and its absence throws a named error rather than sending a
+  request with no model.
+
+The prompt, `max_tokens` and `temperature` are identical on both paths — only the envelope
+differs. The parsers accept either response shape, treat `stop_reason=max_tokens` and
+`finish_reason=length` as the same truncation condition, and read token usage under either
+vendor's field names.
+
+Migration `007_llm_provider_key.sql` re-keys the breaker row from `anthropic` to `llm`,
+carrying any live cooldown across, because a row named after one vendor would have had to
+be renamed on every switch — and the old vendor's cooldown would have been silently
+inherited by the new one.
+
+**▸ Verified.** `wf-extract` ran end to end in n8n 2.38.7 against a local koboldcpp and
+classified a real document through the OpenAI path (`doc_type = irrelevant`, breaker
+untouched, attempts reset). The Anthropic branch cannot be exercised without a key, so it
+is covered instead by `n8n/tests/provider-request.test.js`, which evaluates the shipped
+expressions under both settings and asserts the two branches send the same prompt;
+`n8n/tests/provider-response.test.js` runs the four parsers against both response shapes
+and the degenerate ones. 23 parser assertions, 60 request assertions, all passing. These
+are the first automated tests over the workflow JSON.
+
+A free tier's daily cap is a 429, which the CW-40 breaker already absorbs: the pipeline
+pauses instead of failing a day's documents. That bounds the damage; it does not do the
+work.
 
 ---
 

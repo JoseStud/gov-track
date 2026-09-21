@@ -9,9 +9,18 @@ APP_USER_AGENT=CongresoWatch/0.1 (+https://your-domain.example/metodologia; mail
 EXTRACTOR_URL=http://extractor:8099
 EXTRACTOR_API_KEY=use-the-same-secret-as-the-sidecar
 OCR_TEXT_THRESHOLD=500
+
+# Language model. These three are used only while LLM_BASE_URL is empty.
 ANTHROPIC_API_KEY=...
 ANTHROPIC_MODEL=claude-sonnet-4-5
 ANTHROPIC_CLASSIFIER_MODEL=claude-haiku-4-5
+# Set these instead to use any OpenAI-compatible provider. See "Choosing a language
+# model provider" below.
+LLM_BASE_URL=
+LLM_API_KEY=
+LLM_MODEL=
+LLM_CLASSIFIER_MODEL=
+
 SENADO_AGENDA_URL=https://www.secretariasenado.gov.co/index.php/orden-del-dia-senado
 YOUTUBE_CHANNEL_CAMARA=
 YOUTUBE_CHANNEL_SENADO=
@@ -31,6 +40,70 @@ collide with the running instance unless you give it a different port, e.g.
 `N8N_RUNNERS_BROKER_PORT=5690`.
 
 `n8n` runs outside this Compose project. It must be able to reach Postgres and the extractor. If n8n runs in another Docker Compose stack, attach both stacks to a shared external network or use host-accessible URLs.
+
+## Choosing a language model provider
+
+Four nodes call a model: `Clasificar título económico` (wf-extract), `Resumir fragmento`
+and `Consolidar resumen` (wf-summarize), `Redactar digest` (wf-digest). They switch
+together on a single variable.
+
+**Leave `LLM_BASE_URL` empty** and they call Anthropic with `ANTHROPIC_API_KEY` /
+`ANTHROPIC_MODEL` / `ANTHROPIC_CLASSIFIER_MODEL`, exactly as before.
+
+**Set `LLM_BASE_URL`** and they speak OpenAI `chat/completions` to whatever is there,
+authenticating with `Bearer $LLM_API_KEY`. `LLM_MODEL` becomes required — if it is missing
+the node fails with a named error rather than sending a request with no model.
+
+```env
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_API_KEY=gsk_...
+LLM_MODEL=llama-3.3-70b-versatile
+LLM_CLASSIFIER_MODEL=llama-3.1-8b-instant   # optional; falls back to LLM_MODEL
+```
+
+The prompt, `max_tokens` and `temperature` are identical on both paths; only the envelope
+differs (Anthropic takes `system` as a top-level field, OpenAI takes it as `messages[0]`).
+`n8n/tests/provider-request.test.js` asserts that equivalence.
+
+| Provider | `LLM_BASE_URL` | Notes |
+|---|---|---|
+| Anthropic | *(empty)* | Default. Paid. |
+| Groq | `https://api.groq.com/openai/v1` | Free tier, daily token cap. Model list changes; pin and re-check. |
+| Cerebras | `https://api.cerebras.ai/v1` | Free tier, fastest of these. Small model selection. |
+| koboldcpp | `http://host.docker.internal:5001/v1` | Local, no key, no quota. **Classifier only — see below.** |
+
+### Free tiers and the breaker
+
+A daily token cap is a 429, and the circuit breaker added for CW-40 already handles it:
+the `llm` row in `provider_state` opens, the claim queries stop claiming, and no row burns
+an attempt while it is open. Exhausting a free tier therefore pauses the pipeline instead
+of marking a day's documents as failed. It does *not* make the work happen — it just means
+you lose the day rather than the documents.
+
+### koboldcpp, measured on this machine
+
+Gemma 4 26B-A4B q4_0 on a Ryzen 5 5600G + RX 6600, via `~/koboldcpp/start-gemma.sh`:
+
+- **Classifier: good.** 10/10 correct on real Colombian document titles (including the
+  accented `resolución` that used to be dropped silently), 2.1s average. This is the
+  high-volume call, and it is free and unmetered here.
+- **Summariser: not viable.** One 12,000-character chunk took **321s** and still hit the
+  token ceiling — versus the `options.timeout` of 120s these nodes ship with. A two-chunk
+  document would not finish.
+- **At the default prefill batch size it wedged the GPU**: `radv/amdgpu: The CS has been
+  cancelled because the context is lost` on the first 4,181-token prompt. `--blasbatchsize
+  256` avoided it. Tiny classifier prompts never triggered it.
+- **A wedged engine answers 200 OK** with `finish_reason=error` and an empty body — it
+  does not return an HTTP error. The parsers now name that case explicitly instead of
+  reporting it as malformed JSON.
+
+So the useful local configuration is the classifier only. There is no environment variable
+for that split today: `LLM_BASE_URL` switches all four nodes together. Running the
+classifier locally and the summariser on a hosted provider means editing the two
+`wf-summarize` nodes and `wf-digest` to a second base URL. Tracked as CW-41.
+
+One more constraint: koboldcpp holds ~14 GB of RAM on a 31 GB box, and the extractor's
+Whisper path wants its own. They have not been measured running at the same time.
 
 ## Credential
 
