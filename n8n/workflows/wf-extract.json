@@ -17,8 +17,8 @@
       "position": [-760, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND NOT provider_cooling_down('llm')\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST, created_at DESC\n  FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
-        "options": {}
+        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND NOT provider_cooling_down($1)\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST, created_at DESC\n  FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
+        "options": { "queryReplacement": "={{ [(() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })()] }}" }
       }
     },
     {
@@ -140,14 +140,14 @@
       "waitBetweenTries": 5000,
       "parameters": {
         "method": "POST",
-        "url": "={{ $env.LLM_BASE_URL ? $env.LLM_BASE_URL.replace(/\\/+$/, '') + '/chat/completions' : 'https://api.anthropic.com/v1/messages' }}",
+        "url": "={{ (() => { const cbase = $env.LLM_CLASSIFIER_BASE_URL || ''; const base = cbase || $env.LLM_BASE_URL || ''; return base ? base.replace(/\\/+$/, '') + '/chat/completions' : 'https://api.anthropic.com/v1/messages'; })() }}",
         "sendHeaders": true,
         "specifyHeaders": "json",
-        "jsonHeaders": "={{ JSON.stringify($env.LLM_BASE_URL ? { 'content-type': 'application/json', authorization: 'Bearer ' + ($env.LLM_API_KEY || 'none') } : { 'content-type': 'application/json', 'x-api-key': $env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }) }}",
+        "jsonHeaders": "={{ (() => { const cbase = $env.LLM_CLASSIFIER_BASE_URL || ''; const base = cbase || $env.LLM_BASE_URL || ''; if (!base) return JSON.stringify({ 'content-type': 'application/json', 'x-api-key': $env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }); const key = (cbase ? $env.LLM_CLASSIFIER_API_KEY : $env.LLM_API_KEY) || 'none'; return JSON.stringify({ 'content-type': 'application/json', authorization: 'Bearer ' + key }); })() }}",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
-        "body": "={{ (() => { const openai = Boolean($env.LLM_BASE_URL); const system = 'Responde con una sola palabra de la lista, en minusculas, sin acentos, sin puntuacion y sin explicacion.'; const user = `Clasifica este título colombiano en exactamente una etiqueta: agenda, acta, ponencia, bill, acuerdo, ordenanza, resolucion, irrelevant. Título: ${$json.title}`; const model = openai ? ($env.LLM_CLASSIFIER_MODEL || $env.LLM_MODEL) : ($env.ANTHROPIC_CLASSIFIER_MODEL || 'claude-haiku-4-5'); if (!model) throw new Error('LLM_BASE_URL definido pero falta LLM_MODEL'); const common = { model, max_tokens: 40, temperature: 0 }; return JSON.stringify(openai ? { ...common, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] } : { ...common, system, messages: [{ role: 'user', content: user }] }); })() }}",
+        "body": "={{ (() => { const cbase = $env.LLM_CLASSIFIER_BASE_URL || ''; const base = cbase || $env.LLM_BASE_URL || ''; const openai = Boolean(base); const system = 'Responde con una sola palabra de la lista, en minusculas, sin acentos, sin puntuacion y sin explicacion.'; const user = `Clasifica este título colombiano en exactamente una etiqueta: agenda, acta, ponencia, bill, acuerdo, ordenanza, resolucion, irrelevant. Título: ${$json.title}`; const model = openai ? (cbase ? $env.LLM_CLASSIFIER_MODEL : ($env.LLM_CLASSIFIER_MODEL || $env.LLM_MODEL)) : ($env.ANTHROPIC_CLASSIFIER_MODEL || 'claude-haiku-4-5'); if (!model) throw new Error(cbase ? 'LLM_CLASSIFIER_BASE_URL definido pero falta LLM_CLASSIFIER_MODEL' : 'LLM_BASE_URL definido pero falta LLM_MODEL'); const common = { model, max_tokens: 40, temperature: 0 }; return JSON.stringify(openai ? { ...common, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] } : { ...common, system, messages: [{ role: 'user', content: user }] }); })() }}",
         "options": { "timeout": 60000 }
       }
     },
@@ -169,8 +169,8 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT provider_call_succeeded('llm') WHERE $7::boolean;\nWITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  attempts = 0,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
-        "options": {"queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type ?? null, $json.needs_classification === true] }}"}
+        "query": "SELECT provider_call_succeeded($8) WHERE $7::boolean;\nWITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  attempts = 0,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
+        "options": {"queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type ?? null, $json.needs_classification === true, (() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })()] }}"}
       }
     },
     {
@@ -184,9 +184,9 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "UPDATE documents SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid;\n\nSELECT provider_rate_limited('llm', left($2, 2000)) WHERE $3::boolean;",
+        "query": "UPDATE documents SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid;\n\nSELECT provider_rate_limited($4, left($2, 2000)) WHERE $3::boolean;",
         "options": {
-          "queryReplacement": "={{ [(() => { try { return $('Reclamar documento').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })()] }}"
+          "queryReplacement": "={{ [(() => { try { return $('Reclamar documento').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })(), (() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })()] }}"
         }
       }
     },

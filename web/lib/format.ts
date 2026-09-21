@@ -31,6 +31,18 @@ export function formatCountdown(value: string | null): string {
   return `${hours} h`;
 }
 
+// Breaker keys from provider_state. 'llm-classifier' only appears when the classifier
+// runs on its own provider (CW-41); naming it separately is the point of that split --
+// "Modelo en pausa" would hide which half of the pipeline is actually stopped.
+export function providerLabel(value: string | null): string {
+  const labels: Record<string, string> = {
+    youtube: "YouTube",
+    llm: "El modelo",
+    "llm-classifier": "El clasificador",
+  };
+  return value ? labels[value] ?? "El modelo" : "El modelo";
+}
+
 export function labelDocType(value: string | null): string {
   const labels: Record<string, string> = {
     agenda: "Orden del día",

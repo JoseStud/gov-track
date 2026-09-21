@@ -524,3 +524,66 @@ repo:
 60 request assertions and 23 parser assertions, all passing. Migration 007 was applied
 twice against the live database to confirm idempotency, with a live cooldown seeded
 beforehand to confirm it carries across the rename.
+
+---
+
+## Splitting the provider (2026-09-20, CW-41)
+
+`LLM_CLASSIFIER_BASE_URL` / `LLM_CLASSIFIER_API_KEY` override `LLM_BASE_URL` /
+`LLM_API_KEY` for the classifier alone. That is the configuration the previous section's
+measurements pointed at: the cheap, high-volume call on free local hardware, the expensive
+one hosted.
+
+Two decisions did more work than the variables themselves.
+
+**`LLM_CLASSIFIER_MODEL` stops falling back to `LLM_MODEL`** once a distinct endpoint is
+configured, and throws a named error when absent. Falling back would send one vendor's
+model name to another vendor — which koboldcpp ignores and Cerebras 404s, i.e. the
+failure would be invisible exactly where the local engine is in play.
+
+**The breaker key follows the endpoint** rather than the pipeline. A distinct classifier
+endpoint keys on `llm-classifier` (migration `008`); the same endpoint keys on `llm` and
+leaves that row idle. This required turning the key from a SQL literal into a bound query
+parameter across three `wf-extract` nodes — parameterised rather than interpolated, so
+the SQL stays static. Without it, the split would have been cosmetic: a hosted daily cap
+would still pause a local classifier that has no cap, and a local engine falling over
+would still pause hosted summarisation.
+
+### Verified, with a stub standing in for the hosted side
+
+The hosted endpoint was pointed at a local process that recorded every request and
+answered 429, so a leak could not pass silently.
+
+| Check | Result |
+|---|---|
+| `wf-extract` classifies via the local endpoint | `doc_type = irrelevant` |
+| Requests the classifier sent to the hosted stub | **0** |
+| Hosted breaker open → extraction still runs? | yes |
+| Hosted breaker open → summarisation stops? | yes, 0 claimed of 3 ready |
+| The stub's 429s opened which row? | `llm` only; `llm-classifier` untouched |
+| Attempts burned by those 429s | **0** |
+| Classifier breaker open → `wf-extract` claims | **0**, document left `new` at 0 attempts |
+
+### A correctness bug the switch exposed
+
+`summaries.model` and `summary_chunks.model` were bound to
+`$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'` regardless of who did the work. That string
+is not a label: it is part of the claim predicate and part of the chunk uniqueness key.
+Under a switched provider it would have suppressed re-summarisation forever under a false
+attribution, and — worse — allowed partial chunks written by one model to be consolidated
+by another, silently defeating the invariant CW-34's resume rests on.
+
+Filed and fixed as CW-43, with `n8n/tests/summary-model-identity.test.js` asserting both
+that the identity follows the configured provider and that the downstream nodes keep
+carrying it forward rather than re-deriving it. Verified live: the same run that reported
+`claude-sonnet-4-5` before the fix reports `hosted-model-stub` after.
+
+This is the second time a change in this area turned up a defect that only became live
+once something adjacent became configurable. It is worth assuming there are more.
+
+### Observed, not fixed
+
+Every idle claim emits `{"success": true}` from the Postgres node rather than no items,
+which flows into the next node and fails there. Consequences today are nil, but it makes
+"nothing to do" indistinguishable from a failure in the execution log. Filed as CW-44;
+fixing it touches every workflow's topology and nothing depends on it being wrong.

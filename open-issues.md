@@ -6,13 +6,13 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 15 critical · 6 structural · 4 security · 17 minor.
+**Summary of counts:** 16 critical · 6 structural · 4 security · 18 minor.
 
 **Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
 `fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
 what was verified, and what deliberately was not. Addressed there:
 CW-01, CW-02, CW-05, CW-06, CW-13, CW-24, CW-25, CW-31, CW-32, CW-33, CW-34, CW-35,
-CW-36, CW-37, CW-38, CW-39, CW-40, CW-42. Everything else
+CW-36, CW-37, CW-38, CW-39, CW-40, CW-41, CW-42, CW-43. Everything else
 in this document is still open. Two caveats carried over from that work: no change
 inside an n8n workflow has been executed, because n8n runs outside this Compose
 project; and CW-21 was left alone on purpose, because changing the model string
@@ -53,6 +53,7 @@ severity *downward*.
   - [CW-35 — Cold-start ingestion cannot complete, and retries forever](#cw-35--cold-start-ingestion-cannot-complete-and-retries-forever) ▸
   - [CW-36 — The video RSS parser has never worked](#cw-36--the-video-rss-parser-has-never-worked) ▸
   - [CW-40 — A provider rate limit permanently fails good documents](#cw-40--a-provider-rate-limit-permanently-fails-good-documents) ▸
+  - [CW-43 — Summaries are attributed to a model that may not have written them](#cw-43--summaries-are-attributed-to-a-model-that-may-not-have-written-them) ▸
 - [Structural](#structural)
 - [Security](#security)
 - [Minor](#minor)
@@ -65,6 +66,7 @@ severity *downward*.
   - [CW-39 — Video ingest has no throttle and trips YouTube bot detection](#cw-39--video-ingest-has-no-throttle-and-trips-youtube-bot-detection) ▸
   - [CW-41 — The provider switch is all-or-nothing, which is the wrong granularity](#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity) ▸
   - [CW-42 — The pipeline was welded to one vendor's API shape](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape) ▸
+  - [CW-44 — An empty claim still produces an error item](#cw-44--an-empty-claim-still-produces-an-error-item) ▸
 - [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
 - [Appendix B — What is working well](#appendix-b--what-is-working-well)
 - [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
@@ -1807,7 +1809,7 @@ the cap than anything in Appendix C saw, and narrows the margin that finding res
 
 ### CW-41 — The provider switch is all-or-nothing, which is the wrong granularity
 
-**Severity:** minor · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **OPEN**
+**Severity:** minor · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **FIXED**
 
 The four model calls now switch provider together on `LLM_BASE_URL` (see
 [CW-42](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape)). That is the right
@@ -1828,13 +1830,37 @@ summariser is 2.7x over the 120s `options.timeout` these nodes ship with, on a c
 is not unusually large. Splitting them is worth real money on a free tier with a daily
 token cap; today it requires hand-editing three nodes to a second base URL.
 
-**Fix.** A second pair of variables — say `LLM_CLASSIFIER_BASE_URL` /
-`LLM_CLASSIFIER_API_KEY` — falling back to `LLM_BASE_URL` when unset, so the classifier
-can be pointed at a local engine independently. The request expression already branches on
-provider shape; it only needs to read a different variable. Note that the breaker is
-keyed `llm` for the whole pipeline (migration `007_llm_provider_key.sql`), so a genuine
-split would want a second key rather than letting a local engine's failures pause hosted
-summarisation.
+**Fix.** Applied. `LLM_CLASSIFIER_BASE_URL` / `LLM_CLASSIFIER_API_KEY` override
+`LLM_BASE_URL` / `LLM_API_KEY` for the classifier alone, falling back to them when unset.
+
+Two details matter more than the variables:
+
+- **`LLM_CLASSIFIER_MODEL` stops falling back to `LLM_MODEL`** once a distinct endpoint is
+  configured. A fallback would send one vendor's model name to another vendor — harmless
+  on koboldcpp, a 404 on Cerebras. Absent, it throws a named error instead.
+- **The breaker key follows the endpoint.** A distinct classifier endpoint keys on
+  `llm-classifier` (migration `008_classifier_provider_key.sql`); the same endpoint keys
+  on `llm` as before, leaving that row idle. The key is now a bound query parameter rather
+  than a literal, so the three call sites in `wf-extract` derive it from the environment.
+  Sharing one row would have meant a hosted daily cap pausing a local classifier that has
+  no cap, and a local engine falling over pausing hosted summarisation — a working half
+  stopped by the broken half, in both directions.
+
+**▸ Verified** in n8n 2.38.7 with the classifier pointed at local koboldcpp and
+`LLM_BASE_URL` pointed at a stub that recorded every request and answered 429:
+
+| Check | Result |
+|---|---|
+| `wf-extract` classifies via the local endpoint | `doc_type = irrelevant`, `finish_reason=stop` |
+| Requests the classifier sent to the hosted stub | **0** |
+| Hosted breaker open → does extraction still run? | yes, classified normally |
+| Hosted breaker open → does summarisation stop? | yes, 0 claimed of 3 ready |
+| Stub's 429s open which row? | `llm` only; `llm-classifier` stayed at 0 failures |
+| Attempts burned by those 429s | **0** (CW-40 hand-back intact) |
+| Classifier breaker open → `wf-extract` claims | **0**, document left `new` at 0 attempts |
+
+`n8n/tests/provider-split.test.js` covers the key-selection matrix, including the
+same-URL-twice case that must *not* split.
 
 **Two hazards found while measuring, both already handled in the parsers:**
 
@@ -1894,6 +1920,64 @@ are the first automated tests over the workflow JSON.
 A free tier's daily cap is a 429, which the CW-40 breaker already absorbs: the pipeline
 pauses instead of failing a day's documents. That bounds the damage; it does not do the
 work.
+
+---
+
+### CW-43 — Summaries are attributed to a model that may not have written them
+
+**Severity:** critical · **Area:** `wf-summarize` · **FIXED**
+
+Found while verifying [CW-41](#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity).
+Three Postgres nodes bound the model identity as
+`$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'` — a constant, independent of which provider
+actually did the work. Harmless while Anthropic was the only option; a correctness bug the
+moment `LLM_BASE_URL` became a switch.
+
+That string is not a label. It is part of two keys:
+
+- `summaries` is claimed against `NOT EXISTS (... s.model = $1 ...)`, so a Llama-written
+  summary recorded as `claude-sonnet-4-5` would suppress re-summarisation under Anthropic
+  forever, and the archive would credit a model that never saw the document.
+- `summary_chunks` is unique on `(subject_type, subject_id, input_sha256, model,
+  chunk_index)`. With a constant model, switching providers mid-document lets partial
+  chunks written by one model be picked up and consolidated by another — silently, since
+  the checkpoint's whole invariant is that a model change invalidates it. That invariant
+  is what [CW-34](#cw-34--a-reduce-step-failure-discards-every-paid-map-call)'s resume
+  rests on.
+
+**Fix.** Applied. The three bindings resolve the same way the request body does:
+`$env.LLM_BASE_URL ? $env.LLM_MODEL : ($env.ANTHROPIC_MODEL || 'claude-sonnet-4-5')`. The
+downstream nodes were already carrying the value forward as `$json.model` rather than
+re-deriving it, and `n8n/tests/summary-model-identity.test.js` now asserts they keep doing
+so — a second derivation is exactly how the two could drift apart.
+
+Note this does **not** trigger [CW-21](#cw-21--outdated-model-identifier-as-the-default-in-three-places)'s
+re-summarisation cost for anyone staying on Anthropic: the recorded string only changes
+if the provider actually changes, in which case re-summarising is the correct outcome.
+
+**▸ Verified.** With `LLM_MODEL=hosted-model-stub`, `Cargar fragmentos previos` reported
+`model='hosted-model-stub'`; before the fix the same run reported `claude-sonnet-4-5`.
+
+---
+
+### CW-44 — An empty claim still produces an error item
+
+**Severity:** minor · **Area:** all claim-based workflows · **OPEN**
+
+Observed on every idle `wf-extract` run. The Postgres node answers a zero-row
+`UPDATE ... RETURNING` with `{"success": true}` rather than no items at all, so the
+placeholder flows into `Descargar PDF`, which fails with `URL parameter must be a string,
+got undefined` and routes to `Registrar fallo`.
+
+The consequences are currently nil — `Registrar fallo` updates `WHERE id = $1::uuid` with
+a null id and matches nothing, and the message does not match the rate-limit patterns, so
+no breaker opens. But "nothing to do" is the normal state of a scheduled pipeline, and it
+should not be indistinguishable from a failure in the execution log. It also means a real
+first-node failure has to be picked out of a stream of routine ones.
+
+**Fix.** Guard the claim outputs with an IF on a real identifier (`$json.id` present)
+before the work begins, in each of the claim-based workflows. Not attempted here: it
+touches every workflow's topology, and nothing currently depends on it being wrong.
 
 ---
 

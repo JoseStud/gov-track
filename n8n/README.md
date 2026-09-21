@@ -20,6 +20,10 @@ LLM_BASE_URL=
 LLM_API_KEY=
 LLM_MODEL=
 LLM_CLASSIFIER_MODEL=
+# Optional: classifier on its own provider. See "Running the classifier on a different
+# provider" below.
+LLM_CLASSIFIER_BASE_URL=
+LLM_CLASSIFIER_API_KEY=
 
 SENADO_AGENDA_URL=https://www.secretariasenado.gov.co/index.php/orden-del-dia-senado
 YOUTUBE_CHANNEL_CAMARA=
@@ -97,13 +101,43 @@ Gemma 4 26B-A4B q4_0 on a Ryzen 5 5600G + RX 6600, via `~/koboldcpp/start-gemma.
   does not return an HTTP error. The parsers now name that case explicitly instead of
   reporting it as malformed JSON.
 
-So the useful local configuration is the classifier only. There is no environment variable
-for that split today: `LLM_BASE_URL` switches all four nodes together. Running the
-classifier locally and the summariser on a hosted provider means editing the two
-`wf-summarize` nodes and `wf-digest` to a second base URL. Tracked as CW-41.
+So the useful local configuration is the classifier only — which is what the split below
+is for.
 
 One more constraint: koboldcpp holds ~14 GB of RAM on a 31 GB box, and the extractor's
 Whisper path wants its own. They have not been measured running at the same time.
+
+### Running the classifier on a different provider
+
+`LLM_CLASSIFIER_BASE_URL` overrides `LLM_BASE_URL` for the classifier alone. This is the
+configuration the measurements above point at — the cheap, high-volume call on free local
+hardware, the expensive one hosted:
+
+```env
+LLM_CLASSIFIER_BASE_URL=http://host.docker.internal:5001/v1
+LLM_CLASSIFIER_MODEL=koboldcpp/gemma-4-26B_q4_0-it
+# summariser and digest, hosted:
+LLM_BASE_URL=https://api.groq.com/openai/v1
+LLM_API_KEY=gsk_...
+LLM_MODEL=llama-3.3-70b-versatile
+```
+
+Leaving `LLM_BASE_URL` empty in that example is also valid: the classifier runs locally
+and the summariser stays on Anthropic.
+
+Two things change when a distinct classifier endpoint is configured:
+
+- **`LLM_CLASSIFIER_MODEL` becomes required** and no longer falls back to `LLM_MODEL`.
+  A fallback would send one vendor's model name to another vendor — harmless on koboldcpp,
+  a 404 on Cerebras.
+- **The classifier gets its own circuit-breaker row**, `llm-classifier` (migration
+  `008_classifier_provider_key.sql`). Sharing one row would mean a hosted daily cap
+  pausing a local classifier that has no cap, and a local engine falling over pausing
+  hosted summarisation. The web UI names whichever half is paused rather than saying
+  "Modelo" for both.
+
+Point both variables at the same URL and nothing splits: the classifier keys on `llm`
+like everything else, and `llm-classifier` stays idle.
 
 ## Credential
 

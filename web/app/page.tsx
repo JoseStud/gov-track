@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { SourceLink } from "@/components/SourceLink";
-import { formatCountdown, formatDate, formatRelative, labelDocType } from "@/lib/format";
+import { formatCountdown, formatDate, formatRelative, labelDocType, providerLabel } from "@/lib/format";
 import { getHomeData } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
@@ -144,7 +144,7 @@ export default async function HomePage() {
                 <div className={health.failed ? "is-error" : undefined}><dt>Detenidos</dt><dd>{health.failed}</dd></div>
               </dl>
               {health.cooldown_until && (
-                <small className="cooldown">{health.cooldown_provider === "youtube" ? "YouTube" : "Modelo"} en pausa por límite de tasa · reintenta en {formatCountdown(health.cooldown_until)}</small>
+                <small className="cooldown">{providerLabel(health.cooldown_provider)} en pausa por límite de tasa · reintenta en {formatCountdown(health.cooldown_until)}</small>
               )}
               {health.oldest_pending_at && (
                 <small>Más antiguo en cola: {formatRelative(health.oldest_pending_at)}</small>

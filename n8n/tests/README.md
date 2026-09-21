@@ -4,6 +4,8 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
 
     node n8n/tests/provider-request.test.js
     node n8n/tests/provider-response.test.js
+    node n8n/tests/provider-split.test.js
+    node n8n/tests/summary-model-identity.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -19,6 +21,22 @@ quietly change the prompt.
 shapes plus the degenerate ones: truncation under either vendor's spelling
 (`stop_reason=max_tokens` / `finish_reason=length`), a local engine answering 200 OK with
 `finish_reason=error`, an empty answer, and a two-label answer.
+
+**`provider-split.test.js`** covers CW-41: the classifier following
+`LLM_CLASSIFIER_BASE_URL` while the summariser and digest keep following `LLM_BASE_URL`,
+and the circuit-breaker key following the endpoint. That key matrix includes the case
+that must *not* split — both variables naming the same URL — because a spurious second
+breaker row is the quiet failure here, not a loud one.
+
+**`summary-model-identity.test.js`** covers CW-43: the model recorded against a summary
+must be the model that produced it, since that string is part of both the claim predicate
+and the `summary_chunks` uniqueness key. It also asserts the downstream nodes keep
+carrying the value forward rather than re-deriving it from `$env`.
+
+Note that node names are **not** unique across workflow files — `Registrar fallo` exists
+in three of them. Index by file *and* name; a name-only lookup silently resolves to
+whichever file was read last, which is how an earlier version of the split test reported
+four confident false failures.
 
 These cover the provider abstraction only. Everything else about the workflows is still
 verified by running them in a real n8n — see `../README.md`.
