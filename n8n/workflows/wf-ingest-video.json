@@ -62,6 +62,7 @@
     {
       "id": "insert-video",
       "name": "Insertar videos nuevos",
+      "alwaysOutputData": true,
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [270, 0],
@@ -77,20 +78,38 @@
       "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [500, 0],
+      "position": [
+        500,
+        0
+      ],
       "retryOnFail": true,
-      "maxTries": 3,
+      "maxTries": 2,
       "waitBetweenTries": 5000,
       "parameters": {
         "method": "POST",
         "url": "={{ $env.EXTRACTOR_URL + '/transcript' }}",
         "sendHeaders": true,
-        "headerParameters": { "parameters": [{ "name": "x-api-key", "value": "={{ $env.EXTRACTOR_API_KEY }}" }] },
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.EXTRACTOR_API_KEY }}"
+            }
+          ]
+        },
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
         "body": "={{ JSON.stringify({ url: $json.source_url, language: 'es' }) }}",
-        "options": { "timeout": 1800000 }
+        "options": {
+          "timeout": 1800000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 3000
+            }
+          }
+        }
       }
     },
     {
@@ -102,8 +121,8 @@
       "position": [730, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "UPDATE videos SET transcript = $2, transcript_source = $3::transcript_source, status = 'extracted', locked_at = NULL, locked_by = NULL WHERE id = $1::uuid RETURNING id, status, transcript_source;",
-        "options": { "queryReplacement": "={{ [$('Insertar videos nuevos').item.json.id, $json.text, $json.source] }}" }
+        "query": "SELECT provider_call_succeeded('youtube');\nUPDATE videos SET transcript = $2, transcript_source = $3::transcript_source, status = 'extracted', attempts = 0, error_message = NULL, locked_at = NULL, locked_by = NULL WHERE id = $1::uuid RETURNING id, status, transcript_source;",
+        "options": {"queryReplacement": "={{ [$('Reclamar videos pendientes').item.json.id, $json.text, $json.source] }}"}
       }
     },
     {
@@ -117,10 +136,26 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- One unavailable video must not abort the run. Upcoming live streams (\"This live\n-- event will begin in a few moments\"), members-only videos and region blocks are all\n-- routine on a legislative channel; before this, the first one killed the execution and\n-- every video after it in the batch silently never got a transcript.\nUPDATE videos SET\n  attempts = attempts + 1,\n  status = CASE WHEN attempts + 1 >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000),\n  last_failed_at = now(),\n  updated_at = now()\nWHERE id = $1::uuid;",
+        "query": "-- A YouTube rate limit is about the IP, not the video: hand back the attempt and open\n-- the breaker so the claim above stops issuing work until it expires.\nUPDATE videos SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE id = $1::uuid;\n\nSELECT provider_rate_limited('youtube', left($2, 2000)) WHERE $3::boolean;",
         "options": {
-          "queryReplacement": "={{ [(() => { try { return $('Insertar videos nuevos').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
+          "queryReplacement": "={{ [(() => { try { return $('Reclamar videos pendientes').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? ''); const blob = JSON.stringify(e).toLowerCase(); return code === '429' || /http error 429|too many requests|sign in to confirm|not a bot|rate.?limit/.test(blob); })()] }}"
         }
+      }
+    },
+    {
+      "id": "claim-videos",
+      "name": "Reclamar videos pendientes",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        900,
+        0
+      ],
+      "executeOnce": true,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- CW-02: transcription used to be driven by the insert's RETURNING, so it fired exactly\n-- once per video, ever -- one bad run and that video had no transcript forever. It is a\n-- claim now, like every other processing stage, which also makes it retryable and lets\n-- the batch below be capped without stranding the remainder.\nUPDATE videos SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = coalesce(error_message, 'Ejecucion interrumpida: lease vencido'),\n  last_failed_at = now(), locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE locked_by = 'wf-ingest-video' AND locked_at < now() - interval '40 minutes';\n\nWITH candidate AS (\n  SELECT id FROM videos\n  WHERE status = 'new' AND transcript IS NULL AND attempts < 3\n    AND NOT provider_cooling_down('youtube')\n    AND (locked_at IS NULL OR locked_at < now() - interval '40 minutes')\n  ORDER BY published_at DESC NULLS LAST\n  FOR UPDATE SKIP LOCKED LIMIT 5\n)\nUPDATE videos v SET locked_at = now(), locked_by = 'wf-ingest-video', attempts = v.attempts + 1\nFROM candidate c WHERE v.id = c.id\nRETURNING v.id, v.body_id, v.title, v.source_url, v.attempts;",
+        "options": {}
       }
     }
   ],
@@ -130,9 +165,10 @@
     "Separar feeds": { "main": [[{ "node": "Descargar YouTube RSS", "type": "main", "index": 0 }]] },
     "Descargar YouTube RSS": { "main": [[{ "node": "Interpretar entradas RSS", "type": "main", "index": 0 }]] },
     "Interpretar entradas RSS": { "main": [[{ "node": "Insertar videos nuevos", "type": "main", "index": 0 }]] },
-    "Insertar videos nuevos": { "main": [[{ "node": "Obtener transcripción", "type": "main", "index": 0 }]] },
+    "Insertar videos nuevos": { "main": [[{"node": "Reclamar videos pendientes", "type": "main", "index": 0}]] },
     "Obtener transcripción": { "main": [[{"node": "Guardar transcripción", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Guardar transcripción": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
+    "Guardar transcripción": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Reclamar videos pendientes": { "main": [[{"node": "Obtener transcripción", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,

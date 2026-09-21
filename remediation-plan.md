@@ -98,6 +98,9 @@ From `wiki/Quality-Attributes.md`, all eight items, actually executed:
    arrive.
 6. **Asamblea de Bolívar's YouTube channel is empty** ([CW-29](open-issues.md)), so the
    video path covers three bodies, not four.
+7. **A 45-video backlog now takes nine hourly runs to drain** at 5 per run. That is the
+   deliberate trade for not tripping YouTube's bot detection, but it means a channel
+   that posts heavily can stay behind. Raise the cap only alongside the pacing.
 
 ### Configuration a real deployment needs
 

@@ -11,7 +11,8 @@ evidence that produced it and a concrete fix.
 **Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
 `fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
 what was verified, and what deliberately was not. Addressed there:
-CW-01, CW-02, CW-06, CW-13, CW-24, CW-25, CW-31, CW-32, CW-33, CW-34. Everything else
+CW-01, CW-02, CW-05, CW-06, CW-13, CW-24, CW-25, CW-31, CW-32, CW-33, CW-34, CW-35,
+CW-36, CW-37, CW-38, CW-39, CW-40. Everything else
 in this document is still open. Two caveats carried over from that work: no change
 inside an n8n workflow has been executed, because n8n runs outside this Compose
 project; and CW-21 was left alone on purpose, because changing the model string
@@ -119,6 +120,12 @@ outline:
 ---
 
 ### CW-02 — Videos get exactly one transcription attempt, ever
+
+**Status: FIXED.** An earlier revision of this document listed CW-02 among the addressed
+issues when only `retryOnFail` had been added — that did nothing about the structural
+problem below, and the claim was wrong. Transcription is now driven by a claim on
+`videos` with a lease, an attempt counter and a terminal state, so a video that fails
+today is retried tomorrow. Verified by draining a 45-video backlog across three runs.
 
 **Severity:** critical · **Area:** `n8n/workflows/wf-ingest-video.json`
 
@@ -1734,7 +1741,7 @@ model change correctly invalidates it — the same invariant `summaries` already
 
 ### CW-39 — Video ingest has no throttle and trips YouTube bot detection
 
-**Severity:** minor · **Area:** `wf-ingest-video`
+**Severity:** minor · **Area:** `wf-ingest-video` · **FIXED**
 
 **▸ Measured.** The workflow calls `/transcript` once per new video with no delay
 between calls. A single run over 45 videos was enough to get this IP blocked:
@@ -1753,10 +1760,45 @@ This also bounds [Appendix C](#appendix-c--empirical-validation-2026-09-20)'s 96
 caption hit rate more tightly than that appendix did: the figure holds for paced,
 one-off requests, not for a batch run, and a datacenter IP will hit this sooner.
 
-**Fix.** Rate-limit the transcript loop the way the WordPress feed is already limited,
-cap videos per execution, and treat a 429 as a backoff signal rather than one of three
-retries. `retryOnFail` currently retries a 429 three times five seconds apart, which is
-the opposite of backing off.
+**Fix.** Applied. Fixing it properly required fixing
+[CW-02](#cw-02--videos-get-exactly-one-transcription-attempt-ever) first: transcription
+was driven by the insert's `RETURNING`, so capping a batch would have left every
+remaining video without a transcript forever. Transcription is now a claim, like every
+other processing stage.
+
+- **Capped** at 5 videos per execution, claimed from `videos` rather than taken from the
+  insert, so the remainder simply drains on later runs.
+- **Paced** at one request every 3 seconds via the HTTP node's batching option — which
+  is exactly what n8n's own error message had been suggesting all along.
+- **Backed off**, sharing the provider breaker from
+  [CW-40](#cw-40--a-provider-rate-limit-permanently-fails-good-documents) under the
+  `youtube` key (migration `006_provider_state.sql` generalises it beyond model
+  providers). A 429 or bot check hands the attempt back and opens the breaker; the claim
+  is gated on `NOT provider_cooling_down('youtube')`.
+- `maxTries` on the transcript call dropped from 3 to 2, since hammering a throttled
+  host is the problem rather than the cure.
+
+**▸ Measured.** Three consecutive runs over the same 45-video backlog:
+
+| Run | Transcribed | Errors | YouTube failures |
+|---|---|---|---|
+| 1 | 5 | 0 | 0 |
+| 2 | 10 | 0 | 0 |
+| 3 | 15 | 0 | 0 |
+
+Fifteen paced requests where 45 in a burst had previously earned an IP-wide bot check.
+Runs 2 and 3 transcribing videos ingested in run 1 is the part that was impossible
+before.
+
+Rate-limit detection was checked against the real error bodies captured when this was
+first observed — a genuine 429 plus bot check is detected, while an upcoming live
+stream, "no audio", "no transcript" and a sidecar timeout correctly are not, so those
+still consume an attempt and go terminal.
+
+One incidental observation: the longest transcript pulled in these runs was **172,010
+characters**, against the 192,000-character ceiling in
+[CW-03](#cw-03--long-documents-are-silently-truncated-at-192k-chars). That is closer to
+the cap than anything in Appendix C saw, and narrows the margin that finding rested on.
 
 ---
 

@@ -92,20 +92,22 @@ export async function getHomeData(): Promise<{
           count(*) FILTER (WHERE status = 'failed')::int AS failed,
           count(*) FILTER (WHERE status <> 'failed' AND attempts >= 2)::int AS stuck,
           min(published_at) FILTER (WHERE status IN ('new', 'extracted')) AS oldest_pending_at,
-          (SELECT cooldown_until FROM model_provider_state
-            WHERE provider = 'anthropic' AND cooldown_until > now()) AS model_cooldown_until
+          (SELECT cooldown_until FROM provider_state
+            WHERE cooldown_until > now() ORDER BY cooldown_until DESC LIMIT 1) AS cooldown_until,
+          (SELECT provider FROM provider_state
+            WHERE cooldown_until > now() ORDER BY cooldown_until DESC LIMIT 1) AS cooldown_provider
         FROM work
       `),
     ]);
     return {
       available: true, activities, agendas, bills, sources,
-      health: health[0] ?? { pending: 0, failed: 0, stuck: 0, oldest_pending_at: null, model_cooldown_until: null },
+      health: health[0] ?? { pending: 0, failed: 0, stuck: 0, oldest_pending_at: null, cooldown_until: null, cooldown_provider: null },
     };
   } catch (error) {
     console.error("Unable to load homepage data", error);
     return {
       available: false, activities: [], agendas: [], bills: [], sources: [],
-      health: { pending: 0, failed: 0, stuck: 0, oldest_pending_at: null, model_cooldown_until: null },
+      health: { pending: 0, failed: 0, stuck: 0, oldest_pending_at: null, cooldown_until: null, cooldown_provider: null },
     };
   }
 }

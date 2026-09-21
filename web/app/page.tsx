@@ -135,7 +135,7 @@ export default async function HomePage() {
               </span>
             </Link>
           )) : <p className="muted-copy">Sin conexión a las fuentes.</p>}
-          {available && (health.pending > 0 || health.failed > 0 || health.stuck > 0 || health.model_cooldown_until) && (
+          {available && (health.pending > 0 || health.failed > 0 || health.stuck > 0 || health.cooldown_until) && (
             <div className="pipeline-health">
               <p className="eyebrow">PROCESAMIENTO</p>
               <dl>
@@ -143,8 +143,8 @@ export default async function HomePage() {
                 <div className={health.stuck ? "is-warning" : undefined}><dt>Reintentando</dt><dd>{health.stuck}</dd></div>
                 <div className={health.failed ? "is-error" : undefined}><dt>Detenidos</dt><dd>{health.failed}</dd></div>
               </dl>
-              {health.model_cooldown_until && (
-                <small className="cooldown">Modelo en pausa por límite de tasa · reintenta en {formatCountdown(health.model_cooldown_until)}</small>
+              {health.cooldown_until && (
+                <small className="cooldown">{health.cooldown_provider === "youtube" ? "YouTube" : "Modelo"} en pausa por límite de tasa · reintenta en {formatCountdown(health.cooldown_until)}</small>
               )}
               {health.oldest_pending_at && (
                 <small>Más antiguo en cola: {formatRelative(health.oldest_pending_at)}</small>

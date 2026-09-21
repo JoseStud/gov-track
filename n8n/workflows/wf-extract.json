@@ -17,7 +17,7 @@
       "position": [-760, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND NOT model_cooling_down()\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST, created_at DESC\n  FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
+        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND NOT provider_cooling_down('anthropic')\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST, created_at DESC\n  FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
         "options": {}
       }
     },
@@ -172,7 +172,7 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT model_call_succeeded('anthropic') WHERE $7::boolean;\nWITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  attempts = 0,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
+        "query": "SELECT provider_call_succeeded('anthropic') WHERE $7::boolean;\nWITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  attempts = 0,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
         "options": {"queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type ?? null, $json.needs_classification === true] }}"}
       }
     },
@@ -187,7 +187,7 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "UPDATE documents SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid;\n\nSELECT model_rate_limited('anthropic', left($2, 2000)) WHERE $3::boolean;",
+        "query": "UPDATE documents SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid;\n\nSELECT provider_rate_limited('anthropic', left($2, 2000)) WHERE $3::boolean;",
         "options": {
           "queryReplacement": "={{ [(() => { try { return $('Reclamar documento').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })()] }}"
         }
