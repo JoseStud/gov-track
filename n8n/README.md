@@ -18,7 +18,17 @@ YOUTUBE_CHANNEL_SENADO=
 YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR=
 YOUTUBE_CHANNEL_CONCEJO_CARTAGENA=
 NODE_FUNCTION_ALLOW_BUILTIN=crypto
+
+# Required. n8n blocks $env access inside expressions by default, and every workflow
+# here reads $env. Without this, all seven fail immediately with "access to env vars
+# denied" -- before making a single request.
+N8N_BLOCK_ENV_ACCESS_IN_NODE=false
 ```
+
+Verified against n8n 2.38.7. If you run the workflows from the CLI rather than the
+editor (`n8n execute --id=...`), note that the CLI starts its own task broker and will
+collide with the running instance unless you give it a different port, e.g.
+`N8N_RUNNERS_BROKER_PORT=5690`.
 
 `n8n` runs outside this Compose project. It must be able to reach Postgres and the extractor. If n8n runs in another Docker Compose stack, attach both stacks to a shared external network or use host-accessible URLs.
 

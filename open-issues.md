@@ -6,7 +6,7 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 12 critical · 4 structural · 4 security · 14 minor.
+**Summary of counts:** 14 critical · 6 structural · 4 security · 15 minor.
 
 **Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
 `fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
@@ -18,8 +18,12 @@ project; and CW-21 was left alone on purpose, because changing the model string
 re-summarizes the whole archive.
 
 **Found while remediating.** CW-32, CW-33 and CW-34 were discovered by reading how the
-model steps handle their own output. They are code-reading rather than measurement,
-except where marked.
+model steps handle their own output.
+
+**Found by running the workflows, 2026-09-20.** All seven were imported into n8n 2.38.7
+against the live Postgres and extractor and executed individually. CW-35 through CW-39
+came out of that, and all five are **▸ Measured**: they were observed, not inferred.
+CW-35 and CW-36 each mean a workflow has never been able to complete even once.
 
 **Empirical validation, 2026-09-20.** CW-02, CW-03 and CW-13 were re-tested against the
 running stack and live YouTube sources; CW-24 through CW-31 were discovered by that
@@ -45,6 +49,8 @@ severity *downward*.
   - [CW-26 — Channel→body attribution is impossible as designed](#cw-26--channelbody-attribution-is-impossible-as-designed) ▸
   - [CW-27 — Video ingest has no cursor, so outages lose videos permanently](#cw-27--video-ingest-has-no-cursor-so-outages-lose-videos-permanently)
   - [CW-33 — The title classifier fails closed, deleting documents silently](#cw-33--the-title-classifier-fails-closed-deleting-documents-silently)
+  - [CW-35 — Cold-start ingestion cannot complete, and retries forever](#cw-35--cold-start-ingestion-cannot-complete-and-retries-forever) ▸
+  - [CW-36 — The video RSS parser has never worked](#cw-36--the-video-rss-parser-has-never-worked) ▸
 - [Structural](#structural)
 - [Security](#security)
 - [Minor](#minor)
@@ -803,6 +809,100 @@ means the model said irrelevant, never that the model failed.
 
 ---
 
+### CW-35 — Cold-start ingestion cannot complete, and retries forever
+
+**Severity:** critical · **Area:** `wf-ingest-wp`, `db/migrations/001_init.sql`
+
+**▸ Measured.** `source_cursors.last_seen_at` defaults to the epoch, so the first run of
+`wf-ingest-wp` against a fresh database asks the Cámara for every PDF published since
+1970:
+
+```
+GET /wp-json/wp/v2/media?mime_type=application/pdf&after=1970-01-01T00:00:00.000Z
+    &orderby=date&order=asc&per_page=100
+x-wp-total: 8673        x-wp-totalpages: 87
+```
+
+The node paginates all 87 pages at the configured 1.1-second interval. Observed twice —
+once through n8n, once by walking the pages directly — the site fails partway:
+
+```
+page 10 ok (24s) · page 20 ok (49s) · page 30 ok (74s)
+FIRST FAILURE at page 39 -> HTTP 500 after 98s and 39 requests
+```
+
+The response body is a WordPress fatal-error page: *"Ha habido un error crítico en esta
+web."* Individual pages fetched in isolation return 200 — it is the sustained crawl that
+breaks it.
+
+**Consequence.** The execution dies. Nothing partial is committed, so `last_seen_at`
+stays at 1970, `last_success_at` and `last_error` stay `NULL`, and **zero documents are
+ingested**. The next hourly run repeats exactly the same doomed crawl. A fresh
+deployment never ingests anything, and the operator sees no error anywhere.
+
+Confirmed directly after the failed run:
+
+| | |
+|---|---|
+| `last_seen_at` | `1970-01-01 00:00:00+00` |
+| `last_success_at` | `NULL` |
+| `last_error` | `NULL` |
+| `count(*) FROM documents` | `0` |
+
+Seeding the cursor to 14 days ago and re-running succeeded immediately: 99 documents
+across three bodies, all three cursors advanced. So the pipeline works — it just cannot
+start.
+
+This also violates the politeness property the wiki treats as a correctness
+requirement: the cold start is a full-archive crawl of a government server, repeated
+every hour, forever.
+
+**Fix.** Bound the first window instead of defaulting to the epoch — a
+`last_seen_at` default of `now() - interval '30 days'` makes the cold start cheap, with
+a separate, explicitly-run backfill for history (which the architecture already calls
+for: *"isolating historical backfills from live polling"*). Independently, the ingest
+workflows need the failure path the processing workflows now have, so a run like this
+records `last_error` instead of vanishing.
+
+---
+
+### CW-36 — The video RSS parser has never worked
+
+**Severity:** critical · **Area:** `wf-ingest-video` → `Interpretar entradas RSS`
+
+**▸ Measured.** The node runs in `runOnceForEachItem` mode and returns an *array*:
+
+```js
+return entries.map(match => { ... }).filter(item => item.json.external_id);
+```
+
+In that mode a Code node must return a single `{json: {...}}`. n8n reads the array
+itself as the item and fails:
+
+```
+A 'json' property isn't an object [item 0]
+In the returned data, every key named 'json' must point to an object.
+```
+
+One RSS document contains many `<entry>` elements, so this is inherently a one-to-many
+transform and belongs in `runOnceForAllItems`. As written the node cannot succeed on
+any input, which means **no video has ever been ingested by this workflow**. It fails on
+the first feed, before any database write.
+
+That makes the video findings downstream of it — [CW-02](#cw-02--videos-get-exactly-one-transcription-attempt-ever),
+[CW-24](#cw-24--the-whisper-fallback-is-broken-in-the-shipped-image),
+[CW-26](#cw-26--channelbody-attribution-is-impossible-as-designed),
+[CW-27](#cw-27--video-ingest-has-no-cursor-so-outages-lose-videos-permanently) — latent
+rather than active: nothing reached them.
+
+**Fix.** Applied: mode changed to `runOnceForAllItems`, iterating input items and
+resolving the feed config through `itemMatching()`, since the HTTP node replaces the
+item json with `{ rss }`. After the fix, 45 videos were ingested across three channels
+on the first run. The Asamblea de Bolívar channel returned 0, confirming
+[CW-29](#cw-29--the-asamblea-de-bolívar-channel-is-empty).
+
+---
+
 ## Structural
 
 ### CW-08 — Business logic is trapped in JSON string literals
@@ -962,6 +1062,61 @@ migrations (CW-01 columns, CW-04 column, CW-07 trigger).
 
 Keep `001_init.sql` as-is for fresh volumes (the Docker entrypoint depends on it), and
 have the runner record `001` as applied when it finds the schema already present.
+
+---
+
+### CW-37 — n8n blocks `$env` by default, and the README does not say so
+
+**Severity:** structural · **Area:** `n8n/README.md`
+
+**▸ Measured.** Every workflow reads `$env` — `APP_USER_AGENT`, `EXTRACTOR_URL`,
+`ANTHROPIC_API_KEY`, the channel ids. Recent n8n blocks `$env` inside expressions by
+default, so on a clean install following the README exactly, all seven fail at the first
+node that touches it:
+
+```
+access to env vars denied
+ExpressionError: access to env vars denied
+```
+
+Nothing in `n8n/README.md` mentions `N8N_BLOCK_ENV_ACCESS_IN_NODE`. The documented setup
+procedure cannot work.
+
+**Fix.** Applied: `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` added to the required environment
+block in `n8n/README.md`, with a note about the CLI task-broker port collision when
+running `n8n execute` alongside a live instance.
+
+---
+
+### CW-38 — Error items from Postgres nodes carry no paired-item data
+
+**Severity:** structural · **Area:** all failure handlers
+
+**▸ Measured.** This constrains how any failure path in n8n can be written, so it is
+worth stating separately from the handlers themselves. When a Postgres node fails with
+`onError: continueErrorOutput`, the item it emits on the error branch contains only:
+
+```
+keys on the item json: ['error', 'message']
+pairedItem present: False
+```
+
+No identity, and no paired-item link back to the claim. So `$('Reclamar documento').item`
+— the natural way to ask "which row was this?" — throws, and the failure handler becomes
+the thing that fails:
+
+```
+Paired item data for item from node 'Guardar extracción' is unavailable.
+```
+
+HTTP nodes do not have this problem: a failing `Clasificar título económico` correctly
+attributed its 401 to the right seven rows.
+
+**Fix.** Applied, in two parts. Handlers degrade to `NULL` rather than throwing, so a
+lost identity costs one unrecorded message instead of an execution. And a
+`Recuperar leases vencidos` sweeper runs before each claim, recording any row still
+locked past its lease — which needs no paired-item data at all. That sweeper is what
+actually makes the wiki's claim true: *"leases make abandoned work retryable"*.
 
 ---
 
@@ -1504,6 +1659,34 @@ than restarts, and a `¿Fragmento pendiente?` branch skips the map stage entirel
 every chunk is already checkpointed. The checkpoint is dropped once the consolidated
 summary is saved. Keying on the input hash and the model means a content change or a
 model change correctly invalidates it — the same invariant `summaries` already uses.
+
+---
+
+### CW-39 — Video ingest has no throttle and trips YouTube bot detection
+
+**Severity:** minor · **Area:** `wf-ingest-video`
+
+**▸ Measured.** The workflow calls `/transcript` once per new video with no delay
+between calls. A single run over 45 videos was enough to get this IP blocked:
+
+```
+WARNING: [youtube] Unable to download webpage: HTTP Error 429: Too Many Requests
+ERROR:   [youtube] Sign in to confirm you're not a bot. Use --cookies-from-browser ...
+```
+
+Every subsequent transcript request failed, including ones that had succeeded minutes
+earlier on the same video. `wiki/Quality-Attributes.md` mandates "a request interval of
+roughly one second or more" for government servers, but nothing throttles YouTube, which
+is the more aggressive of the two about automation.
+
+This also bounds [Appendix C](#appendix-c--empirical-validation-2026-09-20)'s 96.7%
+caption hit rate more tightly than that appendix did: the figure holds for paced,
+one-off requests, not for a batch run, and a datacenter IP will hit this sooner.
+
+**Fix.** Rate-limit the transcript loop the way the WordPress feed is already limited,
+cap videos per execution, and treat a 429 as a backoff signal rather than one of three
+retries. `retryOnFail` currently retries a 429 three times five seconds apart, which is
+the opposite of backing off.
 
 ---
 

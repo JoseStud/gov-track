@@ -220,28 +220,73 @@ All five phases applied, on branch `fix/agentic-workloads`, one commit per phase
 | CW-31 (`force_whisper`) | Live call returning `source=whisper` on a captioned video | **Measured** |
 | Classifier logic | The real node code run in Node against nine model responses | **Executed** |
 | Web tier | `tsc --noEmit` and `next build` | **Executed** |
-| **Everything inside the n8n JSON** | **Nothing** | **Unverified** |
+| Every workflow | Imported into n8n 2.38.7 and executed individually against live Postgres + extractor | **Executed** |
+| Model success paths (`Resumir fragmento`, `Consolidar resumen`, `Redactar digest`) | No API credential available | **Unverified** |
 
-### The one thing to be careful about
+### Workflow test results
 
-**n8n runs outside this Compose project and is not running here, so not one workflow
-change was executed.** The SQL inside those nodes was run against the real database and
-the classifier JavaScript was run against real inputs, but the n8n-specific wiring was
-not: error outputs (`onError: continueErrorOutput` and the `main[1]` connections),
-paired-item tracing, `itemMatching()`, and the `¿Fragmento pendiente?` branch exist only
-as JSON that n8n has never loaded.
+All seven were imported into a throwaway n8n 2.38.7 on the project's Docker network and
+executed one at a time, against the live Postgres and extractor. This replaced the
+"nothing was verified" caveat this document previously carried.
 
-Import the seven files into a real n8n, run each workflow manually once — which
-`n8n/README.md` already tells you to do before activating — and check three things
-specifically:
+| Workflow | Result |
+|---|---|
+| `wf-ingest-wp` | **Fails on a cold start** ([CW-35](open-issues.md)); passes with a realistic cursor — 99 documents, all three cursors advanced |
+| `wf-ingest-senado` | **Blocked upstream.** `secretariasenado.gov.co` times out from host and container alike. Workflow behaved correctly; recorded nothing |
+| `wf-extract` | **Passes** after two fixes. 10 claimed, 2 extracted, 1 ghost row, 7 correctly recorded Anthropic 401s |
+| `wf-ingest-video` | **Never worked** ([CW-36](open-issues.md)). After the fix: 45 videos across 3 channels, failure isolation verified |
+| `wf-bills` | **Passes.** Claimed, derived a session, flagged `bill_events_processed` |
+| `wf-summarize` | **Passes up to the model call.** Claim, checkpoint load, chunking, branch, failure recording all verified; resume verified (below) |
+| `wf-digest` | **Not run** — needs a model credential |
 
-1. A forced failure routes to `Registrar fallo` and the row gets an `error_message`.
-2. `$('Cargar fragmentos previos').item` resolves on the error branch. If paired-item
-   tracing does not survive a node failure in your n8n version, that expression returns
-   nothing and the failure is recorded against no row.
-3. A summarization killed between the map and reduce steps resumes on the next claim
-   rather than re-paying for the chunks. `SELECT count(*) FROM summary_chunks` between
-   runs is the whole test.
+Five bugs surfaced, two of them introduced by this plan. Both of mine were in changes
+that looked obviously correct on paper:
+
+- `Evaluar texto y título` read `$json.title`, but `Extraer texto n8n` replaces the item
+  json, so `title` was `undefined` and **every document failed**. The `.first()` I
+  removed in Phase 4 was working around exactly this; `.item` is the right fix.
+- `Guardar extracción` ended up assigning `error_message` twice after the Phase 1 edit,
+  which Postgres rejects outright. The query already set it at the end.
+
+Three were pre-existing and are now filed as CW-35 through CW-39.
+
+**CW-34's fix is verified end to end**, and this is the cleanest result of the run.
+Comparing the two executions:
+
+```
+cold run:    Crear fragmentos -> ¿Fragmento pendiente? -> Resumir fragmento  (paid call)
+resume run:  Crear fragmentos -> ¿Fragmento pendiente? -> Agrupar fragmentos
+                               -> Reunir fragmentos -> Consolidar resumen
+```
+
+With the chunks already checkpointed, `Resumir fragmento` **did not execute at all**.
+The map stage was skipped and the stored partials were read back — which is the whole
+point of the checkpoint.
+
+**The design flaw the testing caught** is [CW-38](open-issues.md): an n8n error item
+from a Postgres node carries no `pairedItem`, so `$('...').item` throws and the failure
+handler becomes the thing that fails. This document previously listed that as the risk
+to check first, and it turned out to be real. Handlers now degrade to `NULL` rather than
+throwing, and a `Recuperar leases vencidos` sweeper catches anything whose identity was
+lost, because it needs no paired-item data at all.
+
+### Still unverified
+
+The three model **success** paths, and `wf-digest` entirely. Claude on Vertex is listed
+for this GCP project but its only supported action is `requestAccess`, so it is not
+usable without enabling it in Model Garden. What that leaves untested is the narrow
+case of a model returning a well-formed response — the plumbing is proven (the nodes
+reached `api.anthropic.com` and handled a structured 401), and the response handling was
+verified separately by running the real `Validar resumen parcial` and `Preparar guardado`
+code against Anthropic-shaped payloads:
+
+| Response | Map step | Reduce step |
+|---|---|---|
+| valid JSON | parsed | parsed |
+| fenced in markdown | parsed | parsed |
+| truncated, `stop_reason=max_tokens` | distinct truncation error | distinct truncation error |
+| malformed, not truncated | parse error, tail logged | parse error, tail logged |
+| empty | parse error | parse error |
 
 ### Corrections the work forced
 
