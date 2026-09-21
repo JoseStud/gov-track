@@ -811,7 +811,7 @@ means the model said irrelevant, never that the model failed.
 
 ### CW-35 — Cold-start ingestion cannot complete, and retries forever
 
-**Severity:** critical · **Area:** `wf-ingest-wp`, `db/migrations/001_init.sql`
+**Severity:** critical · **Area:** `wf-ingest-wp`, `db/migrations/001_init.sql` · **FIXED**
 
 **▸ Measured.** `source_cursors.last_seen_at` defaults to the epoch, so the first run of
 `wf-ingest-wp` against a fresh database asks the Cámara for every PDF published since
@@ -857,12 +857,28 @@ This also violates the politeness property the wiki treats as a correctness
 requirement: the cold start is a full-archive crawl of a government server, repeated
 every hour, forever.
 
-**Fix.** Bound the first window instead of defaulting to the epoch — a
-`last_seen_at` default of `now() - interval '30 days'` makes the cold start cheap, with
-a separate, explicitly-run backfill for history (which the architecture already calls
-for: *"isolating historical backfills from live polling"*). Independently, the ingest
-workflows need the failure path the processing workflows now have, so a run like this
-records `last_error` instead of vanishing.
+**Fix.** Applied, in three parts, and verified against a wiped database.
+
+1. `004_bounded_cold_start.sql` defaults `last_seen_at` to `now() - interval '30 days'`
+   and moves any existing epoch cursor that has never succeeded into the same window.
+2. The feed is now filtered on `modified_after` and ordered by `modified`, the same axis
+   the cursor advances on. That also closes
+   [CW-05](#cw-05--wordpress-cursor-mixes-date-and-modified-skipping-documents): the old
+   query filtered on `date` while advancing by `modified_gmt`, and a page cap would have
+   turned that mismatch into large permanent gaps.
+3. A per-run page cap (`WP_MAX_PAGES_PER_RUN`, default 10) bounds any single execution.
+   Because the cursor resumes exactly where the run stopped, a capped run is one slice
+   of an incremental catch-up rather than a lost run — which is also what makes a
+   deliberate backfill safe: move a cursor back by hand and it walks forward a slice an
+   hour, isolated from live polling exactly as the architecture intends.
+
+**▸ Measured, on a wiped database and volume.** Cold start now completes in **12
+seconds**, ingests **192 documents** across three bodies, and advances all three
+cursors. A second run is a confirmed no-op. For the Cámara the first window is 143 items
+over 2 pages, against 8,673 over 87 before.
+
+The ingest workflows also record failures now, which is the reason this defect went
+unnoticed: a failed cold start was indistinguishable from an ingest that found nothing.
 
 ---
 
