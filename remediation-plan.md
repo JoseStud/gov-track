@@ -221,7 +221,8 @@ All five phases applied, on branch `fix/agentic-workloads`, one commit per phase
 | Classifier logic | The real node code run in Node against nine model responses | **Executed** |
 | Web tier | `tsc --noEmit` and `next build` | **Executed** |
 | Every workflow | Imported into n8n 2.38.7 and executed individually against live Postgres + extractor | **Executed** |
-| Model success paths (`Resumir fragmento`, `Consolidar resumen`, `Redactar digest`) | No API credential available | **Unverified** |
+| Model success paths (`Resumir fragmento`, `Consolidar resumen`, `Redactar digest`) | Run against a real model through an Anthropic→Gemini translating proxy | **Executed** |
+| Web tier with real data | Homepage rendered real summaries and the health panel | **Executed** |
 
 ### Workflow test results
 
@@ -236,8 +237,8 @@ executed one at a time, against the live Postgres and extractor. This replaced t
 | `wf-extract` | **Passes** after two fixes. 10 claimed, 2 extracted, 1 ghost row, 7 correctly recorded Anthropic 401s |
 | `wf-ingest-video` | **Never worked** ([CW-36](open-issues.md)). After the fix: 45 videos across 3 channels, failure isolation verified |
 | `wf-bills` | **Passes.** Claimed, derived a session, flagged `bill_events_processed` |
-| `wf-summarize` | **Passes up to the model call.** Claim, checkpoint load, chunking, branch, failure recording all verified; resume verified (below) |
-| `wf-digest` | **Not run** — needs a model credential |
+| `wf-summarize` | **Passes end to end** against a real model, including a natural mid-run failure and its resume (below) |
+| `wf-digest` | **Passes.** Digest row written with a real Spanish title, tl_dr and one highlight |
 
 Five bugs surfaced, two of them introduced by this plan. Both of mine were in changes
 that looked obviously correct on paper:
@@ -270,23 +271,39 @@ to check first, and it turned out to be real. Handlers now degrade to `NULL` rat
 throwing, and a `Recuperar leases vencidos` sweeper catches anything whose identity was
 lost, because it needs no paired-item data at all.
 
-### Still unverified
+### The model paths, and how they were tested
 
-The three model **success** paths, and `wf-digest` entirely. Claude on Vertex is listed
-for this GCP project but its only supported action is `requestAccess`, so it is not
-usable without enabling it in Model Garden. What that leaves untested is the narrow
-case of a model returning a well-formed response — the plumbing is proven (the nodes
-reached `api.anthropic.com` and handled a structured 401), and the response handling was
-verified separately by running the real `Validar resumen parcial` and `Preparar guardado`
-code against Anthropic-shaped payloads:
+Claude on Vertex is listed for this GCP project but its only supported action is
+`requestAccess`, so it is not usable without enabling it in Model Garden. Rather than
+leave these untested, the workflows were run against **Gemini on its free tier, behind a
+translating proxy that speaks the Anthropic Messages API**. The point of the proxy is
+that the nodes were *not* modified: they kept sending Anthropic-shaped requests and kept
+parsing `content[0].text` and `stop_reason`, so what ran is the shipped code. Only the
+URL differed, and only in the imported test copies — the repo files still point at
+`api.anthropic.com`.
 
-| Response | Map step | Reduce step |
-|---|---|---|
-| valid JSON | parsed | parsed |
-| fenced in markdown | parsed | parsed |
-| truncated, `stop_reason=max_tokens` | distinct truncation error | distinct truncation error |
-| malformed, not truncated | parse error, tail logged | parse error, tail logged |
-| empty | parse error | parse error |
+What that establishes: the request bodies are well-formed enough for a real model to
+answer, the map/reduce fan-out and regrouping work, the validators accept real model
+output including markdown-fenced JSON, the summaries and digests are written correctly,
+`attempts` resets on success, and the chunk checkpoint is cleaned up. What it does not
+establish is anything Anthropic-specific about the wire format beyond the fields these
+workflows read.
+
+**The best evidence came from a failure nobody staged.** On the first full run, Gemini
+returned a transient **503** on one of three `Consolidar resumen` calls — the reduce
+step, after the map calls had been paid for. The run recorded it and moved on. On the
+next run:
+
+```
+¿Fragmento pendiente?   outputs = [2, 1]     <- 2 to the map branch, 1 skipped
+Resumir fragmento       ran with 2 items, not 3
+```
+
+The document whose reduce had failed resumed from its checkpoint, skipped its paid map
+call entirely, and completed. That is precisely the scenario
+[CW-34](open-issues.md) describes, occurring naturally and handled correctly. Before the
+checkpoint existed, that 503 would have discarded the map work and re-paid for it on
+every retry, forever, because there was also no attempt limit.
 
 ### Corrections the work forced
 
