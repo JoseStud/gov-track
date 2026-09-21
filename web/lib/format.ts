@@ -20,6 +20,17 @@ export function formatRelative(value: string | null): string {
   return formatDate(value);
 }
 
+/** Remaining time until a future instant. formatRelative only reads backwards, so it
+ *  renders a cooldown that has not expired yet as "Hace 0 min" -- ago. */
+export function formatCountdown(value: string | null): string {
+  if (!value) return "";
+  const minutes = Math.max(0, Math.round((new Date(value).getTime() - Date.now()) / 60_000));
+  if (minutes < 1) return "menos de 1 min";
+  if (minutes < 60) return `${minutes} min`;
+  const hours = Math.round(minutes / 60);
+  return `${hours} h`;
+}
+
 export function labelDocType(value: string | null): string {
   const labels: Record<string, string> = {
     agenda: "Orden del día",
