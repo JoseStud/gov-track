@@ -50,10 +50,13 @@
       "name": "Interpretar entradas RSS",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
-      "position": [40, 0],
+      "position": [
+        40,
+        0
+      ],
       "parameters": {
-        "mode": "runOnceForEachItem",
-        "jsCode": "const config = $('Separar feeds').item.json.feed;\nconst xml = String($json.rss || '');\nconst decode = value => String(value || '').replace(/<!\\[CDATA\\[|\\]\\]>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, \"'\").replace(/&quot;/g, '\"').trim();\nconst entries = [...xml.matchAll(/<entry>([\\s\\S]*?)<\\/entry>/g)];\nreturn entries.map(match => {\n  const part = match[1];\n  const videoId = part.match(/<yt:videoId>([^<]+)<\\/yt:videoId>/)?.[1];\n  const title = decode(part.match(/<title>([\\s\\S]*?)<\\/title>/)?.[1]);\n  const published = part.match(/<published>([^<]+)<\\/published>/)?.[1];\n  return { json: { body_id: config.body_id, platform: 'youtube', external_id: videoId, title, source_url: `https://www.youtube.com/watch?v=${videoId}`, published_at: published } };\n}).filter(item => item.json.external_id);"
+        "mode": "runOnceForAllItems",
+        "jsCode": "const decode = value => String(value || '').replace(/<!\\[CDATA\\[|\\]\\]>/g, '').replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&#39;/g, \"'\").replace(/&quot;/g, '\"').trim();\nconst input = $input.all();\nconst output = [];\nfor (let index = 0; index < input.length; index++) {\n  // Descargar YouTube RSS replaces the item json with { rss }, so the feed config has\n  // to come back through paired-item tracing rather than off the current item.\n  const config = $('Separar feeds').itemMatching(index).json.feed;\n  const xml = String(input[index].json.rss || '');\n  for (const match of xml.matchAll(/<entry>([\\s\\S]*?)<\\/entry>/g)) {\n    const part = match[1];\n    const videoId = part.match(/<yt:videoId>([^<]+)<\\/yt:videoId>/)?.[1];\n    if (!videoId) continue;\n    output.push({\n      json: {\n        body_id: config.body_id,\n        platform: 'youtube',\n        external_id: videoId,\n        title: decode(part.match(/<title>([\\s\\S]*?)<\\/title>/)?.[1]),\n        source_url: `https://www.youtube.com/watch?v=${videoId}`,\n        published_at: part.match(/<published>([^<]+)<\\/published>/)?.[1],\n      },\n      pairedItem: { item: index },\n    });\n  }\n}\nreturn output;"
       }
     },
     {
@@ -71,6 +74,7 @@
     {
       "id": "transcript-sidecar",
       "name": "Obtener transcripción",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [500, 0],
@@ -92,6 +96,7 @@
     {
       "id": "save-transcript",
       "name": "Guardar transcripción",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [730, 0],
@@ -99,6 +104,23 @@
         "operation": "executeQuery",
         "query": "UPDATE videos SET transcript = $2, transcript_source = $3::transcript_source, status = 'extracted', locked_at = NULL, locked_by = NULL WHERE id = $1::uuid RETURNING id, status, transcript_source;",
         "options": { "queryReplacement": "={{ [$('Insertar videos nuevos').item.json.id, $json.text, $json.source] }}" }
+      }
+    },
+    {
+      "id": "video-record-failure",
+      "name": "Registrar fallo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        900,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- One unavailable video must not abort the run. Upcoming live streams (\"This live\n-- event will begin in a few moments\"), members-only videos and region blocks are all\n-- routine on a legislative channel; before this, the first one killed the execution and\n-- every video after it in the batch silently never got a transcript.\nUPDATE videos SET\n  attempts = attempts + 1,\n  status = CASE WHEN attempts + 1 >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000),\n  last_failed_at = now(),\n  updated_at = now()\nWHERE id = $1::uuid;",
+        "options": {
+          "queryReplacement": "={{ [(() => { try { return $('Insertar videos nuevos').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
+        }
       }
     }
   ],
@@ -109,7 +131,8 @@
     "Descargar YouTube RSS": { "main": [[{ "node": "Interpretar entradas RSS", "type": "main", "index": 0 }]] },
     "Interpretar entradas RSS": { "main": [[{ "node": "Insertar videos nuevos", "type": "main", "index": 0 }]] },
     "Insertar videos nuevos": { "main": [[{ "node": "Obtener transcripción", "type": "main", "index": 0 }]] },
-    "Obtener transcripción": { "main": [[{ "node": "Guardar transcripción", "type": "main", "index": 0 }]] }
+    "Obtener transcripción": { "main": [[{"node": "Guardar transcripción", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Guardar transcripción": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,

@@ -59,16 +59,32 @@
         "operation": "executeQuery",
         "query": "UPDATE documents SET\n  error_message = left($2, 2000),\n  last_failed_at = now(),\n  metadata = CASE WHEN attempts >= 3\n    THEN jsonb_set(metadata, '{bill_events_processed}', 'true'::jsonb)\n    ELSE metadata END,\n  locked_at = CASE WHEN attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid;",
         "options": {
-          "queryReplacement": "={{ [$('Reclamar documento resumido').item.json.id, String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
+          "queryReplacement": "={{ [(() => { try { return $('Reclamar documento resumido').item.json.id } catch (e) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
         }
+      }
+    },
+    {
+      "id": "bills-sweep",
+      "name": "Recuperar leases vencidos",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -980,
+        160
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Safety net. An n8n error item from a Postgres node carries no pairedItem, so\n-- Registrar fallo cannot always tell which row failed. Anything still claimed past its\n-- lease is recorded here on the next tick instead. This is what actually makes the\n-- wiki's claim -- \"leases make abandoned work retryable\" -- true.\nUPDATE documents SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = coalesce(error_message, 'Ejecucion interrumpida: lease vencido'),\n  last_failed_at = now(), locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE locked_by = 'wf-bills' AND locked_at < now() - interval '20 minutes';\nSELECT 1 AS swept;",
+        "options": {}
       }
     }
   ],
   "connections": {
-    "Cada 10 minutos": { "main": [[{ "node": "Reclamar documento resumido", "type": "main", "index": 0 }]] },
+    "Cada 10 minutos": { "main": [[{"node": "Recuperar leases vencidos", "type": "main", "index": 0}]] },
     "Reclamar documento resumido": { "main": [[{ "node": "Derivar identidad y etapa", "type": "main", "index": 0 }]] },
     "Derivar identidad y etapa": { "main": [[{"node": "Guardar proyectos y sesión", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Guardar proyectos y sesión": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
+    "Guardar proyectos y sesión": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Recuperar leases vencidos": { "main": [[{"node": "Reclamar documento resumido", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,

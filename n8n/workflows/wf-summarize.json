@@ -242,13 +242,28 @@
         "operation": "executeQuery",
         "query": "-- Non-terminal failures keep locked_at on purpose: the 30-minute lease expiry is the\n-- retry backoff. Checkpointed partials in summary_chunks survive, so the retry resumes.\nUPDATE documents SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($3, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE $1 = 'document' AND id = $2::uuid;\nUPDATE videos SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($3, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE $1 = 'video' AND id = $2::uuid;",
         "options": {
-          "queryReplacement": "={{ [$('Cargar fragmentos previos').item.json.subject_type, $('Cargar fragmentos previos').item.json.subject_id, String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
+          "queryReplacement": "={{ [(() => { try { return $('Cargar fragmentos previos').item.json.subject_type } catch (e) { return null } })(), (() => { try { return $('Cargar fragmentos previos').item.json.subject_id } catch (e) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000)] }}"
         }
+      }
+    },
+    {
+      "id": "summarize-sweep",
+      "name": "Recuperar leases vencidos",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -1150,
+        160
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Safety net. An n8n error item from a Postgres node carries no pairedItem, so\n-- Registrar fallo cannot always tell which row failed. Anything still claimed past its\n-- lease is recorded here on the next tick instead. This is what actually makes the\n-- wiki's claim -- \"leases make abandoned work retryable\" -- true.\nUPDATE documents SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = coalesce(error_message, 'Ejecucion interrumpida: lease vencido'),\n  last_failed_at = now(), locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE locked_by = 'wf-summarize' AND locked_at < now() - interval '30 minutes';\nUPDATE videos SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = coalesce(error_message, 'Ejecucion interrumpida: lease vencido'),\n  last_failed_at = now(), locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE locked_by = 'wf-summarize' AND locked_at < now() - interval '30 minutes';\nSELECT 1 AS swept;",
+        "options": {}
       }
     }
   ],
   "connections": {
-    "Cada 5 minutos": { "main": [[{ "node": "Reclamar documento extraído", "type": "main", "index": 0 }, { "node": "Reclamar video transcrito", "type": "main", "index": 0 }]] },
+    "Cada 5 minutos": { "main": [[{"node": "Recuperar leases vencidos", "type": "main", "index": 0}]] },
     "Reclamar documento extraído": { "main": [[{"node": "Cargar fragmentos previos", "type": "main", "index": 0}]] },
     "Reclamar video transcrito": { "main": [[{"node": "Cargar fragmentos previos", "type": "main", "index": 0}]] },
     "Crear fragmentos": { "main": [[{"node": "¿Fragmento pendiente?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
@@ -261,7 +276,8 @@
     "¿Fragmento pendiente?": { "main": [[{"node": "Resumir fragmento", "type": "main", "index": 0}], [{"node": "Agrupar fragmentos", "type": "main", "index": 0}]] },
     "Guardar fragmento": { "main": [[{"node": "Agrupar fragmentos", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Reunir fragmentos": { "main": [[{"node": "Consolidar resumen", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Guardar resumen idempotente": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
+    "Guardar resumen idempotente": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Recuperar leases vencidos": { "main": [[{"node": "Reclamar documento extraído", "type": "main", "index": 0}, {"node": "Reclamar video transcrito", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,
