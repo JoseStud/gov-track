@@ -35,6 +35,88 @@ last, and the phases are numbered in dependency order, not severity order.
 
 ---
 
+## Initial deployment assessment
+
+Run against a genuinely clean slate: `docker compose down -v` (volume destroyed), then
+`up`, then the workflows, on 2026-09-20.
+
+**Verdict: a fresh deployment now bootstraps and produces a working site. Before this
+session it could not.** The pipeline was not slow or partially broken on first run — it
+ingested nothing at all, recorded no error, and repeated the same failing crawl every
+hour indefinitely ([CW-35](open-issues.md)). That is now fixed and verified.
+
+### What a clean deploy does now, measured
+
+| | |
+|---|---|
+| Services healthy from `up` | 18s |
+| Migrations applied on the fresh volume | 001–004, automatically via `docker-entrypoint-initdb.d` |
+| Bodies seeded | 4 |
+| First ingest run | **12s, 192 documents** across three bodies, all cursors advanced |
+| Second ingest run | confirmed no-op |
+| Extraction | works, including the OCR path (4 documents with `ocr_used = true`) |
+| Site | renders summaries, the backlog panel, and a source marked `REVISAR` |
+
+### The project's own verification checklist
+
+From `wiki/Quality-Attributes.md`, all eight items, actually executed:
+
+| Check | Result |
+|---|---|
+| Apply the migration twice without error | **Pass** — all four migrations, twice each |
+| Exactly four seeded bodies | **Pass** |
+| Accented and unaccented queries return the same document | **Pass** — `sesión` and `sesion` both return 11 |
+| Scanned acta → non-empty OCR text with `ocr_used = true` | **Pass** — 4 documents took the OCR path |
+| Full pipeline twice, second run a no-op | **Pass** for ingest and extraction; summarization was re-verified earlier in the session, not on this clean run (free-tier model quota) |
+| Interrupt a claimed job, let the lease expire, confirm retryable | **Pass** — lock released, `attempts` preserved, and now an error recorded, which the wiki claimed but no code did |
+| Force a Senado zero-result run and confirm an error is visible | **Now passes** — it failed at the start of this assessment: the run died and wrote nothing. `last_error` and `ingestion_runs` are now written, and the homepage shows `REVISAR` |
+| Web app without Postgres degrades gracefully | **Pass** — HTTP 200 with the degradation banner |
+
+### Blockers and risks for a real deployment
+
+1. **Senado ingests nothing.** `secretariasenado.gov.co` is unreachable — 90s timeouts
+   from both host and container. External to this codebase, but one of four bodies
+   currently contributes zero documents, and the site will show it as `REVISAR`
+   indefinitely.
+2. **Secrets are all defaults.** There is no `.env` in the tree, so the stack runs on
+   Compose fallbacks including `EXTRACTOR_API_KEY=change-me-too`. That must be set
+   before anything is exposed, along with the rest of
+   [CW-12](open-issues.md)/[CW-14](open-issues.md)/[CW-15](open-issues.md), which this
+   plan did not touch.
+3. **No backoff against the model provider.** Observed live during this assessment: a
+   burst of classifier calls hit a provider 429, and `retryOnFail` retried into the
+   quota wall three times, five seconds apart, then burned one of three attempts. The
+   same shape as [CW-39](open-issues.md) but for the model API. A 429 should back off,
+   not consume a life.
+4. **[CW-21](open-issues.md), the model identifiers, is still open on purpose.** The
+   model string is part of the `summaries` uniqueness key, so changing it re-summarizes
+   the whole archive at full cost. Budget it deliberately.
+5. **[CW-03](open-issues.md)'s document truncation is still unmeasured**, and now more
+   reachable than before: the OCR path demonstrably works, so long scanned actas will
+   arrive.
+6. **Asamblea de Bolívar's YouTube channel is empty** ([CW-29](open-issues.md)), so the
+   video path covers three bodies, not four.
+
+### Configuration a real deployment needs
+
+Beyond the documented list in `n8n/README.md`:
+
+```env
+N8N_BLOCK_ENV_ACCESS_IN_NODE=false   # required; without it all seven workflows fail
+WP_MAX_PAGES_PER_RUN=10              # per-run page cap added by the CW-35 fix
+```
+
+To backfill history deliberately, move a cursor back and let it walk forward:
+
+```sql
+UPDATE source_cursors SET last_seen_at = '2025-01-01' WHERE body_id = '<id>';
+```
+
+At 10 pages an hour the Cámara's 87-page archive takes about nine hours, paced, without
+the full-archive crawl that CW-35 was about.
+
+---
+
 ## Phase 0 — Preconditions and one-liners
 
 - [x] **0.1 — `git init`** (CW-10). Phases 1–2 rewrite seven workflow JSON files with no
