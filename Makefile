@@ -13,8 +13,8 @@ migrate:
 	./scripts/migrate.sh
 
 test:
-	docker compose build extractor
-	docker run --rm -e PYTHONPATH=/app -v "$(CURDIR)/services/extractor/tests:/tests:ro" --entrypoint pytest congreso-watch-extractor -p no:cacheprovider /tests
+	docker build --target test -t congreso-watch-extractor-test services/extractor
+	docker run --rm congreso-watch-extractor-test
 	cd web && npm test
 
 web-dev:

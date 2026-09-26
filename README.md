@@ -21,7 +21,8 @@ Architecture is documented as a Markdown wiki starting at [`wiki/Home.md`](wiki/
 
 ```bash
 cp .env.example .env
-# Change both passwords/API keys in .env.
+# Change POSTGRES_PASSWORD, and set the extractor key (required, at least 32 characters):
+perl -pi -e "s/^EXTRACTOR_API_KEY=.*/EXTRACTOR_API_KEY=$(openssl rand -hex 32)/" .env
 docker compose up -d --build
 docker compose ps
 curl http://localhost:8099/health
@@ -40,7 +41,9 @@ The Compose project does not run n8n because the deployment already has it. Foll
 | Extractor | `http://localhost:8099` | PDF text/OCR and YouTube transcript endpoints |
 | Postgres | `localhost:5432` | Source of truth and Spanish full-text index |
 
-All extractor endpoints except `/health` require `x-api-key`. Downloads are HTTPS-only, host allow-listed, redirect-validated, and size-limited.
+Postgres and the extractor are published on `127.0.0.1` only, so they are reachable from this machine but not from the network. Only the web port is published on all interfaces.
+
+All extractor endpoints except `/health` require `x-api-key`. The extractor refuses to start if `EXTRACTOR_API_KEY` is unset, shorter than 32 characters, or still a placeholder, and `docker compose` itself refuses to run without it. Downloads are HTTPS-only, host allow-listed, redirect-validated, and size-limited.
 
 ## Verify
 
