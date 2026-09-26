@@ -10,7 +10,7 @@ logs:
 	docker compose logs -f --tail=100
 
 migrate:
-	docker compose exec -T postgres psql -U $${POSTGRES_USER:-congreso} -d $${POSTGRES_DB:-congreso_watch} -f /docker-entrypoint-initdb.d/001_init.sql
+	./scripts/migrate.sh
 
 test:
 	docker compose build extractor

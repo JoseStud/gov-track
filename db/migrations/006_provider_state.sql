@@ -12,7 +12,23 @@
 
 BEGIN;
 
-ALTER TABLE IF EXISTS model_provider_state RENAME TO provider_state;
+-- Replaying 005 after this file has run (scripts/migrate.sh replays everything on a
+-- database that predates schema_migrations) recreates model_provider_state next to
+-- provider_state, and a bare RENAME then fails. Fold that copy in and drop it instead.
+DO $$
+BEGIN
+  IF to_regclass('model_provider_state') IS NOT NULL THEN
+    IF to_regclass('provider_state') IS NULL THEN
+      ALTER TABLE model_provider_state RENAME TO provider_state;
+    ELSE
+      INSERT INTO provider_state (provider, cooldown_until, consecutive_failures, last_error, updated_at)
+      SELECT provider, cooldown_until, consecutive_failures, last_error, updated_at
+      FROM model_provider_state
+      ON CONFLICT (provider) DO NOTHING;
+      DROP TABLE model_provider_state;
+    END IF;
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS provider_state (
   provider text PRIMARY KEY,

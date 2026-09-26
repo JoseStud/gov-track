@@ -28,7 +28,7 @@ curl http://localhost:8099/health
 open http://localhost:3000
 ```
 
-Postgres automatically runs `db/migrations/001_init.sql` on a new volume. For an existing volume, apply the migration explicitly with `psql` or `make migrate`.
+Postgres automatically runs every file in `db/migrations/` on a new volume. For an existing volume, run `make migrate` (`scripts/migrate.sh`): it applies each migration not yet recorded in the `schema_migrations` table, in file-name order, against the Compose `postgres` service. The first run on a database that predates the table replays every migration once rather than guessing which already ran, so migrations must stay idempotent. `012_web_readonly_role.sh` creates the SELECT-only `congreso_web` role the web app connects as; set `WEB_DB_PASSWORD` in `.env` before the first `docker compose up` or `make migrate`.
 
 The Compose project does not run n8n because the deployment already has it. Follow [`n8n/README.md`](n8n/README.md) to import and configure the workflows.
 
