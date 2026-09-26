@@ -13,8 +13,8 @@ migrate:
 	docker compose exec -T postgres psql -U $${POSTGRES_USER:-congreso} -d $${POSTGRES_DB:-congreso_watch} -f /docker-entrypoint-initdb.d/001_init.sql
 
 test:
-	docker compose build extractor
-	docker run --rm -e PYTHONPATH=/app -v "$(CURDIR)/services/extractor/tests:/tests:ro" --entrypoint pytest congreso-watch-extractor -p no:cacheprovider /tests
+	docker build --target test -t congreso-watch-extractor-test services/extractor
+	docker run --rm congreso-watch-extractor-test
 	cd web && npm test
 
 web-dev:

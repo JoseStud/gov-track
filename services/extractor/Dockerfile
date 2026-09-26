@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -27,3 +27,13 @@ USER extractor
 EXPOSE 8099
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8099"]
 
+
+# `make test` builds this stage explicitly. The suite ships in its own layer on top of
+# the runtime image, so the tests exercise exactly what deploys; the final stage below
+# is what Compose builds by default, and it never contains them.
+FROM runtime AS test
+ENV PYTHONPATH=/app
+COPY --chown=extractor:extractor tests ./tests
+CMD ["pytest", "-p", "no:cacheprovider", "tests"]
+
+FROM runtime
