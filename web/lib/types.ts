@@ -22,6 +22,8 @@ export type Activity = {
   tl_dr: string | null;
   bullets: unknown;
   entities: unknown;
+  /** summaries.metadata of the summary shown; see summaryCoverageNotice. */
+  summary_metadata: unknown;
 };
 
 export type Agenda = {

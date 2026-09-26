@@ -2,7 +2,7 @@ import Link from "next/link";
 import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { SourceLink } from "@/components/SourceLink";
-import { formatCountdown, formatDate, formatRelative, labelDocType, providerLabel } from "@/lib/format";
+import { formatCountdown, formatDate, formatRelative, labelDocType, providerLabel, summaryCoverageNotice } from "@/lib/format";
 import { PHASE_PRODUCTION_BUILD } from "next/constants";
 import { getHomeData } from "@/lib/db";
 
@@ -52,6 +52,7 @@ export default async function HomePage() {
               <p className="story-meta">{lead.body_short_name} · {formatDate(lead.published_at)} · {labelDocType(lead.doc_type)}</p>
               <h3>{lead.title}</h3>
               <p className="lead-summary">{lead.tl_dr ?? "Este documento está disponible; su resumen todavía está en proceso."}</p>
+              {lead.tl_dr && <CoverageNote metadata={lead.summary_metadata} />}
               <SourceLink href={lead.file_url || lead.source_url}>Abrir documento original</SourceLink>
             </>
           ) : (
@@ -68,6 +69,7 @@ export default async function HomePage() {
               <p className="story-meta">{item.body_short_name} · {formatDate(item.published_at)}</p>
               <h3>{item.title}</h3>
               <p>{item.tl_dr ?? "Resumen en proceso."}</p>
+              {item.tl_dr && <CoverageNote metadata={item.summary_metadata} />}
               <SourceLink href={item.file_url || item.source_url}>Ver fuente</SourceLink>
             </article>
           )) : <p className="muted-copy">Sin movimientos adicionales por ahora.</p>}
@@ -166,5 +168,10 @@ export default async function HomePage() {
       </section>
     </main>
   );
+}
+
+function CoverageNote({ metadata }: { metadata: unknown }) {
+  const notice = summaryCoverageNotice(metadata);
+  return notice ? <p className="coverage-note">{notice}</p> : null;
 }
 

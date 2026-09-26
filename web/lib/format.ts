@@ -37,6 +37,23 @@ export function formatCountdown(value: string | null): string {
   return `${hours} h`;
 }
 
+const numberFormatter = new Intl.NumberFormat("es-CO");
+
+/** Disclosure for a summary that read only part of its source (CW-03). The summariser
+ *  stops at a fixed number of chunks and records {truncated, chars_total, chars_covered}
+ *  in summaries.metadata; without this line the reader sees a confident summary with no
+ *  hint that the tail of the record was never read. Returns null when there is nothing
+ *  to disclose. Parsed defensively: metadata is free-form jsonb written by a workflow. */
+export function summaryCoverageNotice(metadata: unknown, source = "del documento"): string | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const { truncated, chars_total: total, chars_covered: covered } = metadata as Record<string, unknown>;
+  if (truncated !== true) return null;
+  if (typeof total === "number" && typeof covered === "number" && total > 0 && covered < total) {
+    return `Este resumen cubre solo los primeros ${numberFormatter.format(covered)} de ${numberFormatter.format(total)} caracteres ${source}.`;
+  }
+  return `Este resumen cubre solo la primera parte ${source}.`;
+}
+
 // Breaker keys from provider_state. 'llm-classifier' only appears when the classifier
 // runs on its own provider (CW-41); naming it separately is the point of that split --
 // "Modelo en pausa" would hide which half of the pipeline is actually stopped.

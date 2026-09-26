@@ -58,11 +58,11 @@ export async function getHomeData(): Promise<{
       query<Activity>(`
         SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
                d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
-               s.tl_dr, s.bullets, s.entities
+               s.tl_dr, s.bullets, s.entities, s.metadata AS summary_metadata
         FROM documents d
         JOIN bodies b ON b.id = d.body_id
         LEFT JOIN LATERAL (
-          SELECT tl_dr, bullets, entities
+          SELECT tl_dr, bullets, entities, metadata
           FROM summaries
           WHERE subject_type = 'document' AND subject_id = d.id
           ORDER BY created_at DESC LIMIT 1
@@ -147,10 +147,10 @@ export async function getBody(slug: string): Promise<(Body & { documents: Activi
   const documents = await query<Activity>(`
     SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
            d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
-           s.tl_dr, s.bullets, s.entities
+           s.tl_dr, s.bullets, s.entities, s.metadata AS summary_metadata
     FROM documents d JOIN bodies b ON b.id = d.body_id
     LEFT JOIN LATERAL (
-      SELECT tl_dr, bullets, entities FROM summaries
+      SELECT tl_dr, bullets, entities, metadata FROM summaries
       WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1
     ) s ON true
     WHERE b.slug = $1 AND d.doc_type IS DISTINCT FROM 'irrelevant' AND d.status <> 'duplicate'
@@ -170,13 +170,13 @@ export async function getSession(id: string) {
            ad.title AS agenda_title, ad.file_url AS agenda_url,
            md.title AS minutes_title, md.file_url AS minutes_url,
            v.title AS video_title, v.source_url AS video_url,
-           sm.tl_dr, sm.bullets, sm.entities
+           sm.tl_dr, sm.bullets, sm.entities, sm.metadata AS summary_metadata
     FROM sessions s JOIN bodies b ON b.id = s.body_id
     ${canonicalDocument("ad", "s.agenda_document_id")}
     ${canonicalDocument("md", "s.minutes_document_id")}
     LEFT JOIN videos v ON v.id = s.video_id
     LEFT JOIN LATERAL (
-      SELECT tl_dr, bullets, entities FROM summaries
+      SELECT tl_dr, bullets, entities, metadata FROM summaries
       WHERE subject_type = 'session' AND subject_id = s.id ORDER BY created_at DESC LIMIT 1
     ) sm ON true
     WHERE s.id = $1::uuid
@@ -207,10 +207,10 @@ export async function searchDocuments(term: string): Promise<Activity[]> {
   return query<Activity>(`
     SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
            d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
-           s.tl_dr, s.bullets, s.entities
+           s.tl_dr, s.bullets, s.entities, s.metadata AS summary_metadata
     FROM documents d JOIN bodies b ON b.id = d.body_id
     LEFT JOIN LATERAL (
-      SELECT tl_dr, bullets, entities FROM summaries
+      SELECT tl_dr, bullets, entities, metadata FROM summaries
       WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1
     ) s ON true
     WHERE d.search_vector @@ websearch_to_tsquery('public.spanish_unaccent', $1)
