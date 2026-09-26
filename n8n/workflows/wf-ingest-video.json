@@ -92,10 +92,7 @@
       "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [
-        500,
-        0
-      ],
+      "position": [960, 0],
       "retryOnFail": true,
       "maxTries": 2,
       "waitBetweenTries": 5000,
@@ -132,7 +129,7 @@
       "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [730, 0],
+      "position": [1190, 0],
       "parameters": {
         "operation": "executeQuery",
         "query": "SELECT provider_call_succeeded('youtube');\nUPDATE videos SET transcript = $2, transcript_source = $3::transcript_source, status = 'extracted', attempts = 0, error_message = NULL, locked_at = NULL, locked_by = NULL WHERE id = $1::uuid RETURNING id, status, transcript_source;",
@@ -144,10 +141,7 @@
       "name": "Registrar fallo",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [
-        900,
-        300
-      ],
+      "position": [1190, 300],
       "parameters": {
         "operation": "executeQuery",
         "query": "-- A YouTube rate limit is about the IP, not the video: hand back the attempt and open\n-- the breaker so the claim above stops issuing work until it expires.\nUPDATE videos SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE id = $1::uuid;\n\nSELECT provider_rate_limited('youtube', left($2, 2000)) WHERE $3::boolean;",
@@ -161,15 +155,39 @@
       "name": "Reclamar videos pendientes",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [
-        900,
-        0
-      ],
+      "position": [500, 0],
       "executeOnce": true,
       "parameters": {
         "operation": "executeQuery",
         "query": "-- CW-02: transcription used to be driven by the insert's RETURNING, so it fired exactly\n-- once per video, ever -- one bad run and that video had no transcript forever. It is a\n-- claim now, like every other processing stage, which also makes it retryable and lets\n-- the batch below be capped without stranding the remainder.\nUPDATE videos SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = coalesce(error_message, 'Ejecucion interrumpida: lease vencido'),\n  last_failed_at = now(), locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE locked_by = 'wf-ingest-video' AND locked_at < now() - interval '40 minutes';\n\nWITH candidate AS (\n  SELECT id FROM videos\n  WHERE status = 'new' AND transcript IS NULL AND attempts < 3\n    AND NOT provider_cooling_down('youtube')\n    AND (locked_at IS NULL OR locked_at < now() - interval '40 minutes')\n  ORDER BY published_at DESC NULLS LAST\n  FOR UPDATE SKIP LOCKED LIMIT 5\n)\nUPDATE videos v SET locked_at = now(), locked_by = 'wf-ingest-video', attempts = v.attempts + 1\nFROM candidate c WHERE v.id = c.id\nRETURNING v.id, v.body_id, v.title, v.source_url, v.attempts;",
         "options": {}
+      }
+    },
+    {
+      "id": "if-claimed-video",
+      "name": "¿Video reclamado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [730, 0],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "leftValue": "={{ typeof $json.id === 'string' && $json.id.length > 0 }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        }
       }
     }
   ],
@@ -180,9 +198,10 @@
     "Descargar YouTube RSS": {"main": [[{"node": "Interpretar entradas RSS", "type": "main", "index": 0}], [{"node": "Registrar fallo de feed", "type": "main", "index": 0}]]},
     "Interpretar entradas RSS": {"main": [[{"node": "Guardar videos y cursor", "type": "main", "index": 0}]]},
     "Guardar videos y cursor": {"main": [[{"node": "Reclamar videos pendientes", "type": "main", "index": 0}], [{"node": "Registrar fallo de feed", "type": "main", "index": 0}]]},
+    "Reclamar videos pendientes": {"main": [[{"node": "¿Video reclamado?", "type": "main", "index": 0}]]},
+    "¿Video reclamado?": {"main": [[{"node": "Obtener transcripción", "type": "main", "index": 0}], []]},
     "Obtener transcripción": {"main": [[{"node": "Guardar transcripción", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]]},
-    "Guardar transcripción": {"main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]]},
-    "Reclamar videos pendientes": {"main": [[{"node": "Obtener transcripción", "type": "main", "index": 0}]]}
+    "Guardar transcripción": {"main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]]}
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,

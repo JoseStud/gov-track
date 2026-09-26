@@ -56,6 +56,9 @@ variants: `SEÑAL`/`SENAL`/decomposed `Ñ`, accented and unaccented `SESIÓN`/`C
 English dubs, and programmes versus sessions that merely contain a programme word. When a
 channel's titles change shape, add the new ones to the fixture with the outcome they
 *should* get and let the test say whether the filter agrees.
+Finally it covers CW-44 for this workflow: `¿Video reclamado?` passes a claimed row and
+stops the `{"success": true}` placeholder a zero-row claim emits, it is the only way into
+`Obtener transcripción`, and every node is reachable from the trigger.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to

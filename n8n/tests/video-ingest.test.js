@@ -1,6 +1,7 @@
 // wf-ingest-video discovery: feed config and title -> body attribution (CW-26), and the
 // per-feed cursor record with its zero-result alarm (CW-27, CW-29), and the relevance
-// filter at discovery (CW-28), checked against fixtures/video-titles.txt.
+// filter at discovery (CW-28), checked against fixtures/video-titles.txt. Also the guard
+// on the transcription claim (CW-44).
 //
 // Runs the shipped `jsCode` of `Configurar feeds` and `Interpretar entradas RSS` against
 // real titles. The titles below are copied verbatim from Canal Congreso Colombia
@@ -320,6 +321,39 @@ console.log('\nWiring');
   const lost = bindFail(() => { throw new Error('Paired item data unavailable'); }, { error: 'boom' });
   check('lost pairing (CW-38) degrades to NULL instead of throwing',
         lost[0] === '[]' && lost[1] === null && lost[2] === 'boom' && lost[3] === null, JSON.stringify(lost));
+}
+
+// ---- empty claim guard (CW-44) --------------------------------------------------------
+console.log('\nEmpty claim guard (CW-44)');
+{
+  const guard = node('¿Video reclamado?');
+  const cond = guard.parameters.conditions.conditions[0];
+  check('guard is an IF testing a boolean true', guard.type === 'n8n-nodes-base.if' &&
+        cond.operator.type === 'boolean' && cond.operator.operation === 'true');
+  const evalGuard = json => new Function('$json', `return (${cond.leftValue.slice(3, -2)});`)(json);
+  check('zero-row claim placeholder {success: true} stops here', evalGuard({ success: true }) === false);
+  check('empty item stops here', evalGuard({}) === false);
+  check('null / empty id stops here', evalGuard({ id: null }) === false && evalGuard({ id: '' }) === false);
+  check('a claimed row passes', evalGuard({ id: 'be72cf8c-cc45-4d73-9be2-05e027993f76', source_url: 'https://www.youtube.com/watch?v=x' }) === true);
+
+  const conns = wf.connections;
+  const targets = (from, output = 0) => (conns[from]?.main?.[output] || []).map(c => c.node);
+  check('claim -> guard, and nothing else', targets('Reclamar videos pendientes').join() === '¿Video reclamado?');
+  check('guard true -> Obtener transcripción', targets('¿Video reclamado?', 0).join() === 'Obtener transcripción');
+  check('guard false -> nowhere', targets('¿Video reclamado?', 1).length === 0);
+  const into = name => Object.entries(conns).flatMap(([from, v]) => v.main.flatMap((out, o) => out.filter(c => c.node === name).map(() => `${from}#${o}`)));
+  check('Obtener transcripción is fed only by the guard', into('Obtener transcripción').join() === '¿Video reclamado?#0', into('Obtener transcripción').join());
+  check('failure handler still fed by both fallible steps',
+        into('Registrar fallo').sort().join() === ['Guardar transcripción#1', 'Obtener transcripción#1'].join());
+
+  // Every node is reachable from the trigger, and nothing dangles.
+  const seen = new Set(['Cada hora · videos']);
+  const queue = ['Cada hora · videos'];
+  while (queue.length) for (const out of conns[queue.shift()]?.main || []) for (const c of out) if (!seen.has(c.node)) { seen.add(c.node); queue.push(c.node); }
+  const unreachable = wf.nodes.map(n => n.name).filter(n => !seen.has(n));
+  check('every node is reachable from the trigger', unreachable.length === 0, unreachable.join());
+  check('node names are unique within the file', new Set(wf.nodes.map(n => n.name)).size === wf.nodes.length);
+  check('node ids are unique within the file', new Set(wf.nodes.map(n => n.id)).size === wf.nodes.length);
 }
 
 console.log(fails ? `\n${fails} failing` : '\nall passing');
