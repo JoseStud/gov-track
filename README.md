@@ -41,6 +41,8 @@ The Compose project does not run n8n because the deployment already has it. Foll
 | Extractor | `http://localhost:8099` | PDF text/OCR and YouTube transcript endpoints |
 | Postgres | `localhost:5432` | Source of truth and Spanish full-text index |
 
+Postgres and the extractor are published on `127.0.0.1` only, so they are reachable from this machine but not from the network. Only the web port is published on all interfaces.
+
 All extractor endpoints except `/health` require `x-api-key`. The extractor refuses to start if `EXTRACTOR_API_KEY` is unset, shorter than 32 characters, or still a placeholder, and `docker compose` itself refuses to run without it. Downloads are HTTPS-only, host allow-listed, redirect-validated, and size-limited.
 
 ## Verify
