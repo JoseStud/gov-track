@@ -271,7 +271,7 @@ def parse_vtt(raw: str) -> str:
 
 
 def _caption_preference(files: list[Path], language: str) -> list[Path]:
-    """Order caption files best-first: `{lang}-orig`, then `{lang}`, then anything else.
+    """Order caption files best-first: `{lang}-orig`, `{lang}`, `{lang}-<region>`, the rest.
 
     `-orig` is YouTube's untouched ASR track; the plain `{lang}` track can be a processed
     or translated one. This used to be decided by `sorted()` alone, which only put
@@ -283,7 +283,8 @@ def _caption_preference(files: list[Path], language: str) -> list[Path]:
         # yt-dlp names subtitles `<stem>.<track>.vtt`.
         parts = path.name.split(".")
         track = parts[-2] if len(parts) >= 3 else ""
-        return rank.get(track, 2), path.name
+        regional = track.startswith(f"{language}-")
+        return rank.get(track, 2 if regional else 3), path.name
 
     return sorted(files, key=key)
 
@@ -372,9 +373,10 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
             "--sub-format",
             "vtt",
             "--sub-langs",
-            # Exactly these two tracks. `{lang}.*` also matched every regional and
-            # translated variant; the two that remain are ranked explicitly below.
-            f"{payload.language}-orig,{payload.language}",
+            # `-orig` and the plain track, ranked explicitly below, plus regional variants
+            # (`es-419`) as a last resort: a video captioned only regionally would
+            # otherwise fall through to Whisper, which costs far more than a second file.
+            f"{payload.language}-orig,{payload.language},{payload.language}-.*",
             "--output",
             output_template,
             url,

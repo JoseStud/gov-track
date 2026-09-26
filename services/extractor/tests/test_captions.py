@@ -1,4 +1,4 @@
-"""CW-30: request only `{lang}-orig` and `{lang}`, and prefer `-orig` on purpose."""
+"""CW-30: prefer `{lang}-orig`, then `{lang}`, then regional variants, on purpose."""
 
 from pathlib import Path
 
@@ -52,4 +52,9 @@ def test_transcript_requests_two_tracks_and_returns_the_orig_one(monkeypatch) ->
     assert response.json() == {"text": "pista original", "source": "captions", "language": "es"}
     assert len(calls) == 1, "captions were found, so no audio download should follow"
     args = calls[0]
-    assert args[args.index("--sub-langs") + 1] == "es-orig,es"
+    assert args[args.index("--sub-langs") + 1] == "es-orig,es,es-.*"
+
+
+def test_regional_track_beats_other_languages() -> None:
+    files = [Path("media.en.vtt"), Path("media.es-419.vtt")]
+    assert main._caption_preference(files, "es")[0].name == "media.es-419.vtt"
