@@ -270,6 +270,24 @@ def parse_vtt(raw: str) -> str:
     return "\n".join(lines)
 
 
+def _caption_preference(files: list[Path], language: str) -> list[Path]:
+    """Order caption files best-first: `{lang}-orig`, then `{lang}`, then anything else.
+
+    `-orig` is YouTube's untouched ASR track; the plain `{lang}` track can be a processed
+    or translated one. This used to be decided by `sorted()` alone, which only put
+    `media.es-orig.vtt` first because `-` happens to sort before `.`.
+    """
+    rank = {f"{language}-orig": 0, language: 1}
+
+    def key(path: Path) -> tuple[int, str]:
+        # yt-dlp names subtitles `<stem>.<track>.vtt`.
+        parts = path.name.split(".")
+        track = parts[-2] if len(parts) >= 3 else ""
+        return rank.get(track, 2), path.name
+
+    return sorted(files, key=key)
+
+
 async def _transcribe_audio(path: Path, language: str) -> str:
     # Child process, not a thread: see app/whisper_worker.py. `_run` kills it on
     # timeout, which `asyncio.to_thread` could not do.
@@ -354,14 +372,16 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
             "--sub-format",
             "vtt",
             "--sub-langs",
-            f"{payload.language}.*,{payload.language}",
+            # Exactly these two tracks. `{lang}.*` also matched every regional and
+            # translated variant; the two that remain are ranked explicitly below.
+            f"{payload.language}-orig,{payload.language}",
             "--output",
             output_template,
             url,
             timeout=180,
         )
         if not payload.force_whisper:
-            caption_files = sorted(directory.glob("*.vtt"))
+            caption_files = _caption_preference(list(directory.glob("*.vtt")), payload.language)
             for caption in caption_files:
                 text = parse_vtt(caption.read_text(encoding="utf-8", errors="replace"))
                 if text.strip():
