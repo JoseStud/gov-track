@@ -26,6 +26,8 @@ LLM_CLASSIFIER_BASE_URL=
 LLM_CLASSIFIER_API_KEY=
 
 SENADO_AGENDA_URL=https://www.secretariasenado.gov.co/index.php/orden-del-dia-senado
+# Canal Congreso Colombia carries both chambers; see "YouTube channel IDs" below.
+YOUTUBE_CHANNEL_CONGRESO=UCJfKMFp7dtO8mpHT56X0kJQ
 YOUTUBE_CHANNEL_CAMARA=
 YOUTUBE_CHANNEL_SENADO=
 YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR=
@@ -172,6 +174,44 @@ The exports use Postgres node version 2.7 because it correctly expands array-val
 ## YouTube channel IDs
 
 Use immutable channel IDs (`UC…`), not handles. Open each official channel, inspect its page source or YouTube RSS link, and enter the corresponding value. Leave an unresolved ID blank; that feed will be skipped.
+
+A feed is a **channel**, not a body. The national plenaries and commissions are broadcast on
+one shared channel, **Canal Congreso Colombia** (`UCJfKMFp7dtO8mpHT56X0kJQ`), which carries
+the Senado *and* the Cámara — the same day's Senado and Cámara plenaries sit side by side in
+its feed. Put that channel in `YOUTUBE_CHANNEL_CONGRESO`, not in `YOUTUBE_CHANNEL_SENADO`.
+Every video's body is then taken from its title (CW-26):
+
+| Variable | Body of a video |
+|---|---|
+| `YOUTUBE_CHANNEL_CONGRESO` | From the title: `SENADO` -> Senado, `CÁMARA` / `REPRESENTANTES` -> Cámara. A title naming neither is **not ingested** — there is no correct body to file it under. |
+| `YOUTUBE_CHANNEL_CAMARA`, `YOUTUBE_CHANNEL_SENADO` | From the title when it names a chamber, otherwise the channel's own body. Only for a chamber's *own* channel. |
+| `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR`, `YOUTUBE_CHANNEL_CONCEJO_CARTAGENA` | Always the channel's body. Titles are not consulted — "Cámara" there is the Cámara de Comercio. |
+
+Matching ignores accents and case (`CÁMARA`, `Cámara`, `CAMARA` are the same). A joint
+session that names both chambers — *Comisiones Económicas Conjuntas Senado y Cámara* — is
+filed once, under the channel's own body if it has one and otherwise under the Senado, and
+carries `metadata.attribution = 'joint'` plus both ids in `metadata.joint_body_ids`. Every
+video records how it was attributed in `videos.metadata.attribution` (`title`, `channel` or
+`joint`).
+
+If the same channel ID is entered under two variables it is polled once, as a shared channel.
+That covers an existing deployment that put Canal Congreso in `YOUTUBE_CHANNEL_SENADO`; moving
+it to `YOUTUBE_CHANNEL_CONGRESO` is still the right configuration, because a chamber variable
+falls back to that chamber for any title that names neither.
+
+The feed only re-files a video it can still see — the 15 most recent. Videos filed under the
+Senado before this change, and already out of the window, can be moved once by hand:
+
+```sql
+UPDATE videos SET body_id = '2e3f84bb-5dcc-47fa-af76-e90ad9e96ef1',
+  metadata = metadata || '{"attribution": "title", "refiled": "CW-26"}'::jsonb
+WHERE body_id = '4b8ea427-3af9-4989-8ae5-36e688871955'
+  AND translate(upper(title), 'ÁÉÍÓÚ', 'AEIOU') ~ '\m(CAMARA|REPRESENTANTES)\M'
+  AND translate(upper(title), 'ÁÉÍÓÚ', 'AEIOU') !~ '\mSENADO\M';
+```
+
+Sessions are live broadcasts and live on the channel's `/streams` tab, not `/videos`. The RSS
+feed includes them; a listing of `/videos` would miss every session.
 
 ## First-run test
 

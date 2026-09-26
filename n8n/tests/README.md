@@ -7,6 +7,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/provider-split.test.js
     node n8n/tests/summary-model-identity.test.js
     node n8n/tests/ingest-schedules.test.js
+    node n8n/tests/video-ingest.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -38,6 +39,13 @@ carrying the value forward rather than re-deriving it from `$env`.
 WordPress, Senado, video) each fire on their own off-round minute — none on `:00`, none on a
 multiple of five, no two sharing a minute, and at least eight minutes between consecutive
 starts — so the government servers and YouTube are never hit in one burst.
+
+**`video-ingest.test.js`** runs the discovery half of `wf-ingest-video` —
+`Configurar feeds` and `Interpretar entradas RSS` — against real titles copied from Canal
+Congreso's `/streams` tab and RSS feed and from the Cámara and Concejo channels. It covers
+CW-26: which body a title resolves to on the shared channel versus a chamber's own channel
+versus a local one, accented, unaccented, lower-case and pre-decomposed spellings, joint
+sessions, and a shared-channel title that names no body being left out rather than guessed.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
