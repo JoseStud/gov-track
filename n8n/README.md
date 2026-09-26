@@ -160,7 +160,7 @@ Assign this credential to every node whose type is Postgres. No credential ident
 4. `wf-bills.json` — derives project identities and procedural events and links agendas/actas into sessions.
 5. `wf-digest.json` — runs at 06:00 America/Bogota.
 6. `wf-ingest-senado.json` — isolated Joomla ingest. A zero-link run writes an error to `source_cursors`, which the web UI surfaces.
-7. `wf-ingest-video.json` — enable only after channel IDs have been resolved and entered.
+7. `wf-ingest-video.json` — enable only after channel IDs have been resolved and entered. Each channel keeps a `source_cursors` row per body, and an empty feed writes an error there the same way the Senado ingest does (see "Video feed cursors" below).
 
 The JSON files default to timezone `America/Bogota` and are deliberately inactive.
 
@@ -212,6 +212,42 @@ WHERE body_id = '4b8ea427-3af9-4989-8ae5-36e688871955'
 
 Sessions are live broadcasts and live on the channel's `/streams` tab, not `/videos`. The RSS
 feed includes them; a listing of `/videos` would miss every session.
+
+## Video feed cursors
+
+YouTube's RSS feed returns the 15 newest items and cannot be paged, so the video ingest keeps
+the evidence the WordPress and Senado ingests already keep (CW-27). On every run, each
+channel writes:
+
+- a `source_cursors` row per body it files videos for, keyed `(body_id, 'youtube:<channel_id>')`
+  — one row for a body's own channel, one each for the Senado and Cámara on
+  `YOUTUBE_CHANNEL_CONGRESO`. `last_seen_at` is the newest video filed for that body,
+  `last_success_at` the last run that got a non-empty feed, and `metadata.last_run` the
+  counts from that run. The homepage source panel groups every cursor by body, so a video
+  feed's `last_error` shows on its body's row with no web change; it does not yet list video
+  feeds separately.
+- an `ingestion_runs` row (`workflow = 'wf-ingest-video'`, `body_id` NULL for the shared
+  channel) with entries seen, videos inserted, and every item that was not ingested and why,
+  in `metadata.rejected_items`.
+
+Two conditions are raised in `last_error`, which the source panel shows as needing review:
+
+| Condition | `last_error` | `last_success_at` |
+|---|---|---|
+| The feed returned no entries at all — a dead, wrong or never-used channel (CW-29) | `El feed de YouTube no devolvió entradas; revisar el canal` | not advanced |
+| Even the oldest entry is newer than the newest one the previous run saw: more videos arrived than the 15-item window holds, so some were never seen | `Posible hueco: …; reconciliar` (also recorded in `metadata.last_gap`, and the run's status is `gap`) | advanced |
+| The RSS request failed (DNS, 404, timeout) | the HTTP error, via `Registrar fallo de feed` | not advanced |
+
+A failed RSS request now affects only its own channel; the other feeds and the transcription
+claim still run.
+
+There is no automated reconciliation yet. When a gap is reported, list the deeper history of
+the channel's `/streams` tab and compare against `videos`:
+
+```bash
+yt-dlp --flat-playlist --playlist-end 200 --print '%(id)s|%(title)s' \
+  "https://www.youtube.com/channel/<channel_id>/streams"
+```
 
 ## First-run test
 

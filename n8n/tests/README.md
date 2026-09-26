@@ -46,6 +46,10 @@ Congreso's `/streams` tab and RSS feed and from the Cámara and Concejo channels
 CW-26: which body a title resolves to on the shared channel versus a chamber's own channel
 versus a local one, accented, unaccented, lower-case and pre-decomposed spellings, joint
 sessions, and a shared-channel title that names no body being left out rather than guessed.
+For CW-27 it checks the parser emits one record per feed — cursor rows per body, the run
+summary, the rejected items, and the zero-result flag on an empty feed (the Asamblea de
+Bolívar case from CW-29) — and the wiring: a failed RSS request or save goes to
+`Registrar fallo de feed`, whose parameters degrade to NULL when pairing is lost (CW-38).
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to

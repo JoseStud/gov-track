@@ -1,4 +1,5 @@
-// wf-ingest-video discovery: feed config and title -> body attribution (CW-26).
+// wf-ingest-video discovery: feed config and title -> body attribution (CW-26), and the
+// per-feed cursor record with its zero-result alarm (CW-27, CW-29).
 //
 // Runs the shipped `jsCode` of `Configurar feeds` and `Interpretar entradas RSS` against
 // real titles. The titles below are copied verbatim from Canal Congreso Colombia
@@ -102,7 +103,7 @@ const concejoFeed = feeds.find(f => f.channel_id === CONCEJO_CH);
 // Accepted videos by title, for one feed.
 const attribute = (feed, titles) => {
   const out = runParse([[feed, titles]]);
-  return Object.fromEntries(out.map(i => [i.json.title, i.json]));
+  return Object.fromEntries(out[0].json.videos.map(v => [v.title, v]));
 };
 
 console.log('\nTitle -> body, shared channel (Canal Congreso)');
@@ -161,23 +162,93 @@ console.log('\nTitle -> body, single-body channels');
         vals.map(v => NAME[v.body_id]).join());
 }
 
-console.log('\nRSS handling');
+console.log('\nRSS handling and the per-feed record (CW-27)');
 {
-  const out = runParse([[shared, ['Audiencia "Minería criminal" & PLENARIA DEL SENADO']], [camaraFeed, ['Plenaria Cámara 1']]]);
-  check('entities decoded', out[0].json.title === 'Audiencia "Minería criminal" & PLENARIA DEL SENADO', out[0].json.title);
+  const out = runParse([[shared, ['Audiencia "Minería criminal" & PLENARIA DEL SENADO', 'FORO VÍA AL LLANO - 16 DE SEPTIEMBRE DE 2026']],
+                        [camaraFeed, ['Plenaria Cámara 1']]]);
+  check('one item per feed, not per video', out.length === 2, out.length);
+  const [a, b] = out.map(o => o.json);
+  check('entities decoded', a.videos[0].title === 'Audiencia "Minería criminal" & PLENARIA DEL SENADO', a.videos[0].title);
   check('paired back to its own feed', out[0].pairedItem.item === 0 && out[1].pairedItem.item === 1);
-  check('watch URL built from the video id', out[1].json.source_url === 'https://www.youtube.com/watch?v=v0');
+  check('watch URL built from the video id', b.videos[0].source_url === 'https://www.youtube.com/watch?v=v0');
+  check('cursor source is youtube:<channel>', a.source === `youtube:${CONGRESO}` && b.source === `youtube:${CAMARA_CH}`);
+  check('shared channel keeps a cursor per chamber', a.cursors.map(c => c.body_id).sort().join() === [BODY.senado, BODY.camara].sort().join());
+  check('own channel keeps a cursor for its own body only', b.cursors.length === 1 && b.cursors[0].body_id === BODY.camara);
+  const senadoCursor = a.cursors.find(c => c.body_id === BODY.senado);
+  const camaraCursor = a.cursors.find(c => c.body_id === BODY.camara);
+  check('cursor advances to the newest video of that body', senadoCursor.last_seen_at === a.videos[0].published_at, senadoCursor.last_seen_at);
+  check('a body with no video this run leaves its cursor alone', camaraCursor.last_seen_at === null);
+  check('the unattributed item is recorded, not dropped silently',
+        a.rejected.length === 1 && a.rejected[0].reason === 'unattributed' && a.rejected[0].external_id === 'v1');
+  check('run summary counts entries, accepted and rejections',
+        a.run.entries === 2 && a.run.accepted === 1 && a.run.rejected.unattributed === 1, JSON.stringify(a.run));
+  check('run summary carries the feed window', a.run.feed_newest_at === '2026-09-11T15:00:00+00:00' && a.run.feed_oldest_at === '2026-09-10T15:00:00+00:00',
+        `${a.run.feed_oldest_at} .. ${a.run.feed_newest_at}`);
+  check('shared channel run has no body; own channel run has its body', a.run_body_id === null && b.run_body_id === BODY.camara);
+  check('a feed with entries is not a zero result', a.zero_results === false && b.zero_results === false);
+}
+{
+  // CW-29: the Asamblea de Bolívar channel, measured: 200 OK and no <entry> at all.
+  const bolivar = runFeeds({ YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR: 'UCX3zzBbab5HVCRXhLO1fzQg' })[0];
+  const [out] = runParse([[bolivar, []]]);
+  check('empty feed still yields its record', Boolean(out));
+  check('empty feed raises the zero-result alarm', out.json.zero_results === true);
+  check('empty feed still names its cursor row', out.json.cursors.length === 1 && out.json.cursors[0].body_id === BODY.asamblea);
+}
+{
+  // A feed that only returned rejected items is working, not silent.
+  const [out] = runParse([[shared, ['FORO VÍA AL LLANO - UNA CONEXIÓN ESTRATÉGICA PARA COLOMBIA - 16 DE SEPTIEMBRE DE 2026']]]);
+  check('all-rejected feed is not a zero result', out.json.zero_results === false && out.json.videos.length === 0);
 }
 
 // ---- wiring ----------------------------------------------------------------------------
 console.log('\nWiring');
 {
-  const insert = node('Insertar videos nuevos').parameters;
-  check('insert writes metadata', /metadata\) VALUES/.test(insert.query) && /\$7::jsonb/.test(insert.query));
-  check('insert re-files a video whose body changed, and only then',
-        /DO UPDATE SET body_id = EXCLUDED\.body_id/.test(insert.query) &&
-        /WHERE videos\.body_id IS DISTINCT FROM EXCLUDED\.body_id/.test(insert.query));
-  check('insert binds seven parameters', /JSON\.stringify\(\$json\.metadata/.test(insert.options.queryReplacement));
+  const conns = wf.connections;
+  const targets = (from, output = 0) => (conns[from]?.main?.[output] || []).map(c => c.node);
+  check('RSS success -> parser', targets('Descargar YouTube RSS').join() === 'Interpretar entradas RSS');
+  check('RSS failure -> Registrar fallo de feed (one dead channel no longer ends the run)',
+        node('Descargar YouTube RSS').onError === 'continueErrorOutput' &&
+        targets('Descargar YouTube RSS', 1).join() === 'Registrar fallo de feed');
+  check('parser -> Guardar videos y cursor', targets('Interpretar entradas RSS').join() === 'Guardar videos y cursor');
+  check('save failure -> Registrar fallo de feed', node('Guardar videos y cursor').onError === 'continueErrorOutput' &&
+        targets('Guardar videos y cursor', 1).join() === 'Registrar fallo de feed');
+  check('the old per-video insert node is gone', !wf.nodes.some(n => n.name === 'Insertar videos nuevos'));
+  for (const [from, list] of Object.entries(conns)) {
+    check(`connection source exists: ${from}`, wf.nodes.some(n => n.name === from));
+    for (const out of list.main) for (const c of out) check(`connection target exists: ${from} -> ${c.node}`, wf.nodes.some(n => n.name === c.node));
+  }
+
+  const save = node('Guardar videos y cursor').parameters;
+  check('save writes metadata', /INSERT INTO videos \(body_id, platform, external_id, title, source_url, published_at, metadata\)/.test(save.query));
+  check('save re-files a video whose body changed, and only then',
+        /DO UPDATE SET body_id = EXCLUDED\.body_id/.test(save.query) &&
+        /WHERE videos\.body_id IS DISTINCT FROM EXCLUDED\.body_id/.test(save.query));
+  check('save upserts source_cursors on its primary key', /INSERT INTO source_cursors[\s\S]*ON CONFLICT \(body_id, source\) DO UPDATE/.test(save.query));
+  check('zero result keeps last_success_at and sets last_error',
+        /last_success_at = CASE WHEN \$4::boolean THEN sc\.last_success_at ELSE now\(\) END/.test(save.query) &&
+        /no devolvió entradas/.test(save.query));
+  check('every run is written to ingestion_runs', /INSERT INTO ingestion_runs/.test(save.query));
+
+  // The bound parameters, from a real parser item.
+  const [item] = runParse([[shared, ['PLENARIA DEL SENADO DE LA REPÚBLICA - 16 DE SEPTIEMBRE DE 2026', 'FORO VÍA AL LLANO']]]);
+  const params = new Function('$json', `return (${save.options.queryReplacement.slice(3, -2)});`)(item.json);
+  check('save binds seven parameters', params.length === 7, params.length);
+  check('$1 is the accepted videos as JSON', JSON.parse(params[0]).length === 1);
+  check('$2 is the cursor source', params[1] === `youtube:${CONGRESO}`);
+  check('$3 is the cursor rows as JSON', JSON.parse(params[2]).length === 2);
+  check('$4 is the zero-result flag', params[3] === false);
+  check('$6 is NULL for the shared channel', params[5] === null);
+  check('$7 is the rejected items as JSON', JSON.parse(params[6])[0].reason === 'unattributed');
+
+  const fail = node('Registrar fallo de feed').parameters;
+  const bindFail = ($, json) => new Function('$', '$json', `return (${fail.options.queryReplacement.slice(3, -2)});`)($, json);
+  const withFeed = bindFail(() => ({ item: { json: { feed: shared } } }), { error: { message: 'getaddrinfo ENOTFOUND www.youtube.com' } });
+  check('feed failure marks every cursor row of that feed',
+        JSON.parse(withFeed[0]).length === 2 && withFeed[1] === `youtube:${CONGRESO}` && /ENOTFOUND/.test(withFeed[2]));
+  const lost = bindFail(() => { throw new Error('Paired item data unavailable'); }, { error: 'boom' });
+  check('lost pairing (CW-38) degrades to NULL instead of throwing',
+        lost[0] === '[]' && lost[1] === null && lost[2] === 'boom' && lost[3] === null, JSON.stringify(lost));
 }
 
 console.log(fails ? `\n${fails} failing` : '\nall passing');

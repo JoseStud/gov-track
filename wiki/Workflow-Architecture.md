@@ -8,7 +8,7 @@ n8n is the orchestration layer. Workflow exports live in [`n8n/workflows`](../n8
 |---|---|---|---|
 | `wf-ingest-wp` | Three staggered schedules | `documents`, `source_cursors`, `ingestion_runs` | Shared only by the three WordPress bodies |
 | `wf-ingest-senado` | Schedule and Joomla HTML | same ingest tables | Isolated from WordPress markup and pagination |
-| `wf-ingest-video` | YouTube RSS per configured channel | `videos` | A missing channel ID disables only that feed |
+| `wf-ingest-video` | YouTube RSS per configured channel | `videos`, `source_cursors`, `ingestion_runs` | A missing channel ID disables only that feed; a failed or empty feed is recorded on its own cursor and the others carry on |
 | `wf-extract` | Claim `documents.status = new` | document text, hash, type, status | One claimed document per execution path |
 | `wf-summarize` | Extracted documents and transcribed videos | `summaries`, subject status | Idempotent per subject/model/input hash |
 | `wf-bills` | Classified stage-bearing documents | `bills`, `bill_events`, `sessions` | Derived data can be rebuilt from documents |
