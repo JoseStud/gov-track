@@ -8,6 +8,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-congreso_watch}
       POSTGRES_USER: ${POSTGRES_USER:-congreso}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-congreso}
+      # Password for the read-only congreso_web role (012_web_readonly_role.sh).
+      WEB_DB_PASSWORD: ${WEB_DB_PASSWORD:-congreso_web}
     ports:
       - "5432:5432"
     volumes:
@@ -43,7 +45,8 @@ services:
       context: ./web
     restart: unless-stopped
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://congreso:congreso@postgres:5432/congreso_watch}
+      # SELECT-only role (CW-14), not the owner. WEB_DB_PASSWORD must be URL-safe here.
+      DATABASE_URL: ${WEB_DATABASE_URL:-postgresql://congreso_web:${WEB_DB_PASSWORD:-congreso_web}@postgres:5432/${POSTGRES_DB:-congreso_watch}}
       NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
     ports:
       - "3000:3000"
