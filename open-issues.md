@@ -18,6 +18,21 @@ inside an n8n workflow has been executed, because n8n runs outside this Compose
 project; and CW-21 was left alone on purpose, because changing the model string
 re-summarizes the whole archive.
 
+**Second remediation pass, 2026-09-26**, same branch. Addressed: CW-03 (disclosure
+only — the chunk ceiling is unchanged and is really 183,000 chars, because chunks
+overlap), CW-04, CW-07, CW-09 (extractor tests now ship in a `test` image stage),
+CW-10 (the repo has been under git since the first pass), CW-11 (`scripts/migrate.sh` /
+`make migrate`), CW-12, CW-13 (container limits and loopback port), CW-14, CW-15, CW-16,
+CW-17, CW-18, CW-19, CW-20, CW-22, CW-26, CW-27 (cursor, alarm and gap detection; the
+weekly yt-dlp reconciliation is **not** built), CW-28, CW-29, CW-30 (explicit track
+preference; both tracks are still downloaded when YouTube serves both) and CW-44.
+**Still open:** CW-08, CW-21 (deliberately — it is a budget decision), CW-23, and the
+unfinished halves of CW-09, CW-27 and CW-30 noted above. Workflow changes were verified by
+node tests over the shipped node code and by running their SQL in rolled-back transactions
+against the live Postgres; none were executed inside n8n. New operator settings:
+`EXTRACTOR_API_KEY` is now required (32+ chars), `WEB_DB_PASSWORD`, and
+`YOUTUBE_CHANNEL_CONGRESO`.
+
 **Found while remediating.** CW-32, CW-33 and CW-34 were discovered by reading how the
 model steps handle their own output.
 
