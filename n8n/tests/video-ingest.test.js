@@ -1,5 +1,6 @@
 // wf-ingest-video discovery: feed config and title -> body attribution (CW-26), and the
-// per-feed cursor record with its zero-result alarm (CW-27, CW-29).
+// per-feed cursor record with its zero-result alarm (CW-27, CW-29), and the relevance
+// filter at discovery (CW-28), checked against fixtures/video-titles.txt.
 //
 // Runs the shipped `jsCode` of `Configurar feeds` and `Interpretar entradas RSS` against
 // real titles. The titles below are copied verbatim from Canal Congreso Colombia
@@ -164,7 +165,7 @@ console.log('\nTitle -> body, single-body channels');
 
 console.log('\nRSS handling and the per-feed record (CW-27)');
 {
-  const out = runParse([[shared, ['Audiencia "Minería criminal" & PLENARIA DEL SENADO', 'FORO VÍA AL LLANO - 16 DE SEPTIEMBRE DE 2026']],
+  const out = runParse([[shared, ['Audiencia "Minería criminal" & PLENARIA DEL SENADO', 'COMISIÓN ORDENAMIENTO TERRITORIAL   - 23 de Septiembre de  2026']],
                         [camaraFeed, ['Plenaria Cámara 1']]]);
   check('one item per feed, not per video', out.length === 2, out.length);
   const [a, b] = out.map(o => o.json);
@@ -201,6 +202,76 @@ console.log('\nRSS handling and the per-feed record (CW-27)');
   check('all-rejected feed is not a zero result', out.json.zero_results === false && out.json.videos.length === 0);
 }
 
+// ---- relevance filter (CW-28) ---------------------------------------------------------
+console.log('\nRelevance filter against real titles (fixtures/video-titles.txt)');
+const FEED_FOR = { CONGRESO: shared, SENADO_DB: shared, CAMARA: camaraFeed, CONCEJO_CARTAGENA: concejoFeed };
+const fixture = fs.readFileSync(path.join(__dirname, 'fixtures', 'video-titles.txt'), 'utf8')
+  .split('\n').filter(l => l && !l.startsWith('#'))
+  .map(l => { const [channel, id, expected, ...title] = l.split('|'); return { channel, id, expected, title: title.join('|') }; });
+// Outcome for a list of titles on one feed: body name (+joint) or -reason, by title.
+const outcomes = (feed, titles) => {
+  const [out] = runParse([[feed, titles]]);
+  const byId = {};
+  for (const v of out.json.videos) byId[v.external_id] = `${NAME[v.body_id]}${v.metadata.attribution === 'joint' ? '+joint' : ''}`;
+  for (const r of out.json.rejected) byId[r.external_id] = `-${r.reason}`;
+  return titles.map((t, i) => byId[`v${i}`]);
+};
+const buckets = {};
+for (const channel of Object.keys(FEED_FOR)) {
+  const rows = fixture.filter(r => r.channel === channel);
+  const got = outcomes(FEED_FOR[channel], rows.map(r => r.title));
+  let wrong = 0;
+  rows.forEach((r, i) => {
+    if (got[i] !== r.expected) { wrong++; check(`${channel} ${r.id} ${r.title.slice(0, 50)}`, false, `expected ${r.expected}, got ${got[i]}`); }
+    if (channel === 'CONGRESO') buckets[got[i]] = (buckets[got[i]] || 0) + 1;
+  });
+  check(`${channel}: all ${rows.length} titles give the expected outcome`, wrong === 0, `${wrong} differ`);
+}
+console.log(`       Canal Congreso /streams buckets: ${JSON.stringify(buckets)}`);
+check('Canal Congreso: exactly one live signal', buckets['-live'] === 1);
+check('Canal Congreso: every English dub rejected (20 of the 60)', buckets['-english'] === 20, buckets['-english']);
+check('Canal Congreso: no English title is ingested',
+      fixture.filter(r => r.channel === 'CONGRESO' && /\b(COMMISSION|COMMITTEES|PLENARY|SENATE)\b/.test(r.title)).every(r => r.expected === '-english'));
+
+console.log('\nRelevance filter, spelling variants');
+const VARIANTS = [
+  // [title, feed, expected]
+  ['CANAL CONGRESO COLOMBIA SEÑAL EN VIVO', shared, '-live'],
+  ['CANAL CONGRESO COLOMBIA SENAL EN VIVO', shared, '-live'],
+  ['Canal Congreso Colombia señal en vivo', shared, '-live'],
+  ['CANAL CONGRESO COLOMBIA SEÑAL EN VIVO', shared, '-live'],        // decomposed Ñ
+  ['CANAL CONGRESO COLOMBIA SEÑAL  EN  VIVO', shared, '-live'],            // doubled spaces
+  ['SENATE PEACE COMMISSION - September 08, 2026.', shared, '-english'],
+  ['HOUSE OF REPRESENTATIVES PLENARY SESSION - SEPTEMBER 15, 2026', shared, '-english'],
+  ['Before the Plenary Session - September 23, 2026', shared, '-english'],
+  ['SESION PLENARIA DEL SENADO - 23 DE SEPTIEMBRE', shared, 'senado'],     // unaccented
+  ['Sesión plenaria del Senado - 23 de septiembre', shared, 'senado'],
+  ['COMISION PRIMERA DE CAMARA - 24 de Septiembre', shared, 'camara'],
+  ['Comisión primera de Cámara - 24 de septiembre', shared, 'camara'],  // NFD accents
+  ['Audiencia pública Comisión Quinta del Senado', shared, 'senado'],
+  ['ANTES DE LA PLENARIA - Septiembre  23 de 2026', shared, '-programme'],
+  ['Comisiones al día I Intensos debates de control político', shared, '-programme'],
+  ['Noticiero del senado I JEP en la mira: proponen recorte y desmonte', shared, '-programme'],
+  ['FL 25 de sept I PL Seguimiento preventivo', shared, '-programme'],
+  // A session whose title merely contains a programme word is not a programme.
+  ['PLENARIA DEL SENADO - EN LA MESA EL PRESUPUESTO 2027', shared, 'senado'],
+  ['Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 30 de 2026.', concejoFeed, 'concejo'],
+  ['Clausura de Sesiones extraordinarias del Concejo Distrital de Cartagena', concejoFeed, 'concejo'],
+  ['LUCES, CÁMARA Y REGIÓN Temporada 1 - Capitulo 11', camaraFeed, '-not_session'],
+];
+for (const [title, feed, expected] of VARIANTS) {
+  const [got] = outcomes(feed, [title]);
+  check(`${title.slice(0, 58)} -> ${expected}`, got === expected, got);
+}
+{
+  const [out] = runParse([[shared, ['CANAL CONGRESO COLOMBIA SEÑAL EN VIVO', 'SEVENTH COMMISSION SENATE OF THE REPUBLIC - September 23, 2026',
+                                    'FORO VÍA AL LLANO', 'COMISIÓN ORDENAMIENTO TERRITORIAL', 'PLENARIA DEL SENADO']]]);
+  check('each rejection keeps its id, title and reason',
+        out.json.rejected.map(r => `${r.external_id}:${r.reason}`).join() === 'v0:live,v1:english,v2:not_session,v3:unattributed');
+  check('rejection counts go into the run summary (source_cursors.metadata / ingestion_runs)',
+        JSON.stringify(out.json.run.rejected) === JSON.stringify({ live: 1, english: 1, not_session: 1, unattributed: 1 }), JSON.stringify(out.json.run.rejected));
+}
+
 // ---- wiring ----------------------------------------------------------------------------
 console.log('\nWiring');
 {
@@ -231,7 +302,7 @@ console.log('\nWiring');
   check('every run is written to ingestion_runs', /INSERT INTO ingestion_runs/.test(save.query));
 
   // The bound parameters, from a real parser item.
-  const [item] = runParse([[shared, ['PLENARIA DEL SENADO DE LA REPÚBLICA - 16 DE SEPTIEMBRE DE 2026', 'FORO VÍA AL LLANO']]]);
+  const [item] = runParse([[shared, ['PLENARIA DEL SENADO DE LA REPÚBLICA - 16 DE SEPTIEMBRE DE 2026', 'COMISIÓN ORDENAMIENTO TERRITORIAL']]]);
   const params = new Function('$json', `return (${save.options.queryReplacement.slice(3, -2)});`)(item.json);
   check('save binds seven parameters', params.length === 7, params.length);
   check('$1 is the accepted videos as JSON', JSON.parse(params[0]).length === 1);

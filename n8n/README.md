@@ -213,6 +213,44 @@ WHERE body_id = '4b8ea427-3af9-4989-8ae5-36e688871955'
 Sessions are live broadcasts and live on the channel's `/streams` tab, not `/videos`. The RSS
 feed includes them; a listing of `/videos` would miss every session.
 
+## Which videos are ingested
+
+Only legislative sessions are transcribed and summarised (CW-28). Every RSS entry is checked
+on its accent- and case-folded title before anything is inserted, and an entry that fails is
+not written to `videos` at all:
+
+| Reason | Rule | Example |
+|---|---|---|
+| `live` | The 24/7 channel signal — a perpetual stream yt-dlp would never finish | `CANAL CONGRESO COLOMBIA SEÑAL EN VIVO` |
+| `english` | English words (`COMMISSION`, `PLENARY`, `SENATE`, English month names, …) and no Spanish session or body word — a dub of a session already ingested in Spanish | `SEVENTH COMMISSION SENATE OF THE REPUBLIC - September 23, 2026` |
+| `programme` | Starts with a channel programme's name, including those that contain a session word | `Comisiones al día I …`, `ANTES DE LA PLENARIA - …`, `FL 25 de sept I …`, `#NCR Emisión …` |
+| `not_session` | None of `PLENARIA`, `COMISIÓN(ES)`, `SESIÓN(ES)`, `AUDIENCIA` | `FORO VÍA AL LLANO - …`, `XXXIII CONCURSO NACIONAL DE LA CANCIÓN INÉDITA …` |
+| `unattributed` | On the shared channel, a session whose title names neither chamber (CW-26) | `COMISIÓN ORDENAMIENTO TERRITORIAL - 23 de Septiembre de 2026` |
+
+Measured on the 60 newest items of Canal Congreso's `/streams` tab (2026-09-26): 31
+ingested (18 Senado, 7 Cámara, 6 joint sessions), 20 English dubs, 6 unattributed, 2
+non-session events, 1 live signal. Its RSS feed the same day: 5 of 15 ingested, 7
+programmes, 3 unattributed. These titles, with their expected outcomes, are the fixture in
+`n8n/tests/fixtures/video-titles.txt`.
+
+Rejections are not written to `videos`, so nothing is transcribed for them, but they are
+not invisible either: each run's `ingestion_runs.metadata.rejected_items` lists every one
+with its id, title and reason, and `source_cursors.metadata.last_run.rejected` holds the
+counts. To review what was filtered:
+
+```sql
+SELECT r.started_at, i->>'reason' AS reason, i->>'title' AS title, i->>'external_id' AS id
+FROM ingestion_runs r, jsonb_array_elements(r.metadata->'rejected_items') i
+WHERE r.workflow = 'wf-ingest-video' AND r.started_at > now() - interval '1 day'
+ORDER BY r.started_at DESC;
+```
+
+The same items reappear in every run while they stay in the 15-item window, so expect
+repeats. Videos ingested before this filter existed stay in `videos`; it does not delete.
+The RSS feed does not say whether an item is live, so the live signal is recognised by its
+title only. A session title in English only, with no Spanish counterpart, would be dropped
+as a dub.
+
 ## Video feed cursors
 
 YouTube's RSS feed returns the 15 newest items and cannot be paged, so the video ingest keeps

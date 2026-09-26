@@ -50,6 +50,12 @@ For CW-27 it checks the parser emits one record per feed — cursor rows per bod
 summary, the rejected items, and the zero-result flag on an empty feed (the Asamblea de
 Bolívar case from CW-29) — and the wiring: a failed RSS request or save goes to
 `Registrar fallo de feed`, whose parameters degrade to NULL when pairing is lost (CW-38).
+For CW-28 it replays `fixtures/video-titles.txt` — 110 real titles from four sources, each
+with the outcome it must get (a body, or a rejection reason) — and a set of spelling
+variants: `SEÑAL`/`SENAL`/decomposed `Ñ`, accented and unaccented `SESIÓN`/`COMISIÓN`,
+English dubs, and programmes versus sessions that merely contain a programme word. When a
+channel's titles change shape, add the new ones to the fixture with the outcome they
+*should* get and let the test say whether the filter agrees.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
