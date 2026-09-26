@@ -7,7 +7,7 @@ export const dynamic = "force-dynamic";
 
 export default async function SessionPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
-  const session = await getSession(id).catch(() => null);
+  const session = await getSession(id);
   if (!session) notFound();
   const bullets = Array.isArray(session.bullets) ? session.bullets : [];
   return (

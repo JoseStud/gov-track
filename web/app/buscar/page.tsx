@@ -4,9 +4,11 @@ import { searchDocuments } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 
-export default async function SearchPage({ searchParams }: { searchParams: Promise<{ q?: string }> }) {
-  const { q = "" } = await searchParams;
-  const results = q ? await searchDocuments(q).catch(() => []) : [];
+export default async function SearchPage({ searchParams }: { searchParams: Promise<{ q?: string | string[] }> }) {
+  const { q: raw } = await searchParams;
+  const q = (Array.isArray(raw) ? raw[0] : raw) ?? "";
+  // No catch: a database failure is not "no matches" (CW-22).
+  const results = q ? await searchDocuments(q) : [];
   return (
     <main>
       <header className="page-head search-page-head">

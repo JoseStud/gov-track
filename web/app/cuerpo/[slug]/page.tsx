@@ -15,7 +15,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function BodyPage({ params }: Props) {
   const { slug } = await params;
-  const body = await getBody(slug).catch(() => null);
+  const body = await getBody(slug);
   if (!body) notFound();
   return (
     <main>

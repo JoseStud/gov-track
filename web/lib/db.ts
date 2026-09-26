@@ -120,6 +120,10 @@ export async function getHomeData(): Promise<{
   }
 }
 
+// The detail lookups below return null only when the record genuinely does not exist,
+// and let infrastructure failures (connection refused, timeout) throw, so the page can
+// tell "not found" (404) apart from "database down" (error boundary, 500). CW-22.
+
 export async function getBody(slug: string): Promise<(Body & { documents: Activity[] }) | null> {
   const bodies = await query<Body>(`SELECT * FROM bodies WHERE slug = $1`, [slug]);
   if (!bodies[0]) return null;
@@ -138,7 +142,12 @@ export async function getBody(slug: string): Promise<(Body & { documents: Activi
   return { ...bodies[0], documents };
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 export async function getSession(id: string) {
+  // A non-UUID path segment cannot name a session. Answer that without a round trip,
+  // rather than letting the `::uuid` cast raise and be mistaken for a missing row.
+  if (!UUID.test(id)) return null;
   const rows = await query(`
     SELECT s.*, b.slug AS body_slug, b.name AS body_name,
            ad.title AS agenda_title, ad.file_url AS agenda_url,
