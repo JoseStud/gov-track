@@ -118,6 +118,10 @@ for (const c of CASES) {
   const q = node('Guardar proyectos y sesión').parameters.query;
   check('save: inserts titulo', /INSERT INTO bills \([^)]*\btitulo\b/.test(q));
   check('save: never overwrites a stored title', /titulo = coalesce\(bills\.titulo, EXCLUDED\.titulo\)/.test(q));
+  // CW-17 rides on the same statement: estado may only move when the date does.
+  check('save: estado gated on last_movement_at (CW-17)',
+        /estado = CASE WHEN EXCLUDED\.last_movement_at >= coalesce\(bills\.last_movement_at, '-infinity'::timestamptz\)\s+THEN EXCLUDED\.estado ELSE bills\.estado END/.test(q));
+  check('save: no unconditional estado assignment left', !/estado = EXCLUDED\.estado\s*,/.test(q));
 }
 
 console.log(fails ? `\n${fails} FAILURES` : '\nall bill-title checks passed');

@@ -70,7 +70,10 @@ realistic Cámara, Senado, Asamblea and Concejo titles -- guillemets, curly and 
 quotes, titles wrapped across lines of extracted text, chamber suffixes -- plus the cases
 that must yield no title (no formula, a formula after a sentence break) or no bill at all
 (a Gaceta citation, "plenaria"). The Gaceta case is verbatim from an agenda in the archive,
-where an earlier draft of the pattern invented bill `PL-250-2026`.
+where an earlier draft of the pattern invented bill `PL-250-2026`. It also pins the
+upsert's CW-17 rule -- `estado` changes only when `last_movement_at` does not go back --
+which was exercised against the live Postgres in a rolled-back transaction: a late
+radicación dated before a segundo debate left the stage at segundo debate.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
