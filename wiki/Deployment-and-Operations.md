@@ -31,7 +31,7 @@ If n8n runs in another Docker network, attach both deployments to a private shar
 | Download policy | extractor | `ALLOWED_DOWNLOAD_HOSTS`, `MAX_DOWNLOAD_MB`, `APP_USER_AGENT` |
 | Processing | extractor and n8n | `OCR_TEXT_THRESHOLD`, `WHISPER_MODEL` |
 | Model provider | n8n | `ANTHROPIC_API_KEY`, model names |
-| Video sources | n8n | four `YOUTUBE_CHANNEL_*` IDs |
+| Video sources | n8n | `YOUTUBE_CHANNEL_CONGRESO` (shared Senado/Cámara channel) and the per-body `YOUTUBE_CHANNEL_*` IDs; `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR` stays blank — that body has no videos |
 
 Secrets belong in environment or a secret manager, never workflow JSON or Markdown.
 

@@ -30,6 +30,7 @@ SENADO_AGENDA_URL=https://www.secretariasenado.gov.co/index.php/orden-del-dia-se
 YOUTUBE_CHANNEL_CONGRESO=UCJfKMFp7dtO8mpHT56X0kJQ
 YOUTUBE_CHANNEL_CAMARA=
 YOUTUBE_CHANNEL_SENADO=
+# Leave blank: the Asamblea de Bolívar has no videos on YouTube (CW-29).
 YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR=
 YOUTUBE_CHANNEL_CONCEJO_CARTAGENA=
 NODE_FUNCTION_ALLOW_BUILTIN=crypto
@@ -209,6 +210,16 @@ WHERE body_id = '4b8ea427-3af9-4989-8ae5-36e688871955'
   AND translate(upper(title), 'ÁÉÍÓÚ', 'AEIOU') ~ '\m(CAMARA|REPRESENTANTES)\M'
   AND translate(upper(title), 'ÁÉÍÓÚ', 'AEIOU') !~ '\mSENADO\M';
 ```
+
+**Leave `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR` blank.** The Asamblea Departamental de Bolívar has
+no video source: `@asambleadebolivar` resolves to `UCX3zzBbab5HVCRXhLO1fzQg`, but that channel
+has no videos tab and its RSS feed returns zero entries (measured 2026-09-20, CW-29). Of the
+four bodies, three have video: the Senado and Cámara through Canal Congreso (and optionally
+the Cámara's own channel), and the Concejo de Cartagena through its own channel. The
+Asamblea's documents still come in through `wf-ingest-wp`. If the channel is entered anyway it
+is polled every hour and raises the zero-result alarm below on every run — which is the
+intended way to notice if it ever starts publishing, but otherwise just noise on the
+Asamblea's row of the source panel.
 
 Sessions are live broadcasts and live on the channel's `/streams` tab, not `/videos`. The RSS
 feed includes them; a listing of `/videos` would miss every session.
