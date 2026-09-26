@@ -8,6 +8,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/summary-model-identity.test.js
     node n8n/tests/claim-guard.test.js
     node n8n/tests/summary-coverage.test.js
+    node n8n/tests/extract-duplicate.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -53,6 +54,15 @@ resume, and a full resume that skips the map stage. Those SQL hops are the reaso
 simulation: they rebuild the item from their column lists, so a field not selected there is
 silently dropped, and only an end-to-end walk notices. The arithmetic cases pin the real
 ceiling at 183,000 characters (the chunks overlap), not the 192,000 the issue quotes.
+
+**`extract-duplicate.test.js`** covers CW-04's shape: the advisory lock is the first
+statement of `Guardar extracción`, duplicates get `'duplicate'` rather than `'summarized'`,
+and no claim query can select a duplicate. The race itself needs a real database and was
+run against the live Postgres rather than here: two sessions, each one multi-statement
+query (one implicit transaction, as n8n sends a batch), saving the same hash while the
+first held its transaction open. Without the lock the second failed on the unique key and
+lost its whole batch; with it the second waited ~2s and saved its row as `duplicate` of the
+first. Same-batch duplicates (two items, one transaction) resolve the same way.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to

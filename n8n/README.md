@@ -153,7 +153,7 @@ Assign this credential to every node whose type is Postgres. No credential ident
 ## Workflows and activation order
 
 1. `wf-ingest-wp.json` — one workflow, three staggered schedules. The HTTP node paginates the WordPress REST feed and waits 1.1 seconds between pages.
-2. `wf-extract.json` — claims one PDF, hashes it, tries n8n extraction, sends short/empty results to OCR, then classifies the title. The `crypto` built-in is required by its Code node.
+2. `wf-extract.json` — claims one PDF, hashes it, tries n8n extraction, sends short/empty results to OCR, then classifies the title. The `crypto` built-in is required by its Code node. A PDF byte-identical to one already extracted is saved as status `duplicate` with `metadata.duplicate_of` pointing at the original; no claim picks it up. Saves take one advisory lock, so two executions extracting the same bytes at once produce one `extracted` row and one `duplicate` instead of a unique-key failure. Requires migration `009`.
 3. `wf-summarize.json` — map/reduce structured Spanish summaries for documents and videos. Its uniqueness key prevents repeat model charges for the same input hash/model. Input is capped at 16 overlapping chunks, which reach **183,000 characters**; anything longer is summarized from that prefix only, and every summary records its coverage in `summaries.metadata` (`truncated`, `chars_total`, `chars_covered`) so the cut is never silent. Requires migration `010`.
 4. `wf-bills.json` — derives project identities and procedural events and links agendas/actas into sessions.
 5. `wf-digest.json` — runs at 06:00 America/Bogota.
