@@ -156,10 +156,12 @@ Assign this credential to every node whose type is Postgres. No credential ident
 ## Workflows and activation order
 
 1. `wf-ingest-wp.json` — one workflow, three staggered schedules. The HTTP node paginates the WordPress REST feed and waits 1.1 seconds between pages.
-2. `wf-extract.json` — claims one PDF, hashes it, tries n8n extraction, sends short/empty results to OCR, then classifies the title. The `crypto` built-in is required by its Code node.
-3. `wf-summarize.json` — map/reduce structured Spanish summaries for documents and videos. Its uniqueness key prevents repeat model charges for the same input hash/model.
-4. `wf-bills.json` — derives project identities and procedural events and links agendas/actas into sessions.
+2. `wf-extract.json` — claims one PDF, hashes it, tries n8n extraction, sends short/empty results to OCR, then classifies the title. The `crypto` built-in is required by its Code node. A PDF byte-identical to one already extracted is saved as status `duplicate` with `metadata.duplicate_of` pointing at the original; no claim picks it up. Saves take one advisory lock, so two executions extracting the same bytes at once produce one `extracted` row and one `duplicate` instead of a unique-key failure. Requires migration `009`.
+3. `wf-summarize.json` — map/reduce structured Spanish summaries for documents and videos. Its uniqueness key prevents repeat model charges for the same input hash/model. Input is capped at 16 overlapping chunks, which reach **183,000 characters**; anything longer is summarized from that prefix only, and every summary records its coverage in `summaries.metadata` (`truncated`, `chars_total`, `chars_covered`) so the cut is never silent. Requires migration `010`.
+4. `wf-bills.json` — derives project identities and procedural events and links agendas/actas into sessions. It also takes a provisional `bills.titulo` from the clause after the bill number when that clause opens with the usual formula ("por medio de la cual…", "por el cual…"), and never overwrites a title already stored. `estado` only moves forward in time with `last_movement_at`, so an older document processed late cannot rewind a bill's stage. Bare `PL 045/2024C` is recognised only with its chamber marker, because agendas also write Gaceta numbers as `PL 250/2026`.
 5. `wf-digest.json` — runs at 06:00 America/Bogota.
+
+Postgres runs in UTC, so the workflows never use `CURRENT_DATE` or `now()::date`: "today" is `(now() AT TIME ZONE 'America/Bogota')::date`, publication dates are converted to Bogotá before being cut to a day, and a calendar date stored in a `timestamptz` is anchored at Bogotá midnight. Otherwise anything after 19:00 Bogotá lands on the next day.
 6. `wf-ingest-senado.json` — isolated Joomla ingest. A zero-link run writes an error to `source_cursors`, which the web UI surfaces.
 7. `wf-ingest-video.json` — enable only after channel IDs have been resolved and entered. Each channel keeps a `source_cursors` row per body, and an empty feed writes an error there the same way the Senado ingest does (see "Video feed cursors" below).
 

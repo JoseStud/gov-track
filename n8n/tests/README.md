@@ -8,8 +8,13 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/summary-model-identity.test.js
     node n8n/tests/ingest-schedules.test.js
     node n8n/tests/video-ingest.test.js
+    node n8n/tests/claim-guard.test.js
+    node n8n/tests/summary-coverage.test.js
+    node n8n/tests/extract-duplicate.test.js
+    node n8n/tests/bill-title.test.js
+    node n8n/tests/timezone.test.js
 
-Both read the workflow JSON in `../workflows` directly, so they test what actually ships
+All read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
 
 **`provider-request.test.js`** evaluates the `url`, `jsonHeaders` and `body` expressions of
@@ -60,10 +65,54 @@ Finally it covers CW-44 for this workflow: `¿Video reclamado?` passes a claimed
 stops the `{"success": true}` placeholder a zero-row claim emits, it is the only way into
 `Obtener transcripción`, and every node is reachable from the trigger.
 
+**`claim-guard.test.js`** covers CW-44. A zero-row claim (`WITH ... UPDATE ... RETURNING`)
+comes out of the Postgres node as one `{"success": true}` item, not as no items, so each
+claim-based workflow now routes its claim through an IF on a real identifier. The test
+checks the wiring rather than the node's existence: every claim feeds the guard, the
+guard's true branch is the only way into the first work node, its false branch is empty,
+and the condition rejects the placeholder but passes a claimed row. It also pins down why
+`wf-digest` needs no guard -- its collector is a plain `SELECT`, which n8n does answer with
+zero items.
+
+**`summary-coverage.test.js`** covers CW-03. It runs the real `Crear fragmentos`,
+`Validar resumen parcial`, `Agrupar fragmentos` and `Preparar guardado` code, simulates the
+two SQL hops in between (`Guardar fragmento`, `Reunir fragmentos`) from their own `SELECT`
+lists and `queryReplacement`, and asserts that `truncated` / `chars_total` /
+`chars_covered` reach the `metadata` parameter of the save -- on a cold run, a partial
+resume, and a full resume that skips the map stage. Those SQL hops are the reason for the
+simulation: they rebuild the item from their column lists, so a field not selected there is
+silently dropped, and only an end-to-end walk notices. The arithmetic cases pin the real
+ceiling at 183,000 characters (the chunks overlap), not the 192,000 the issue quotes.
+
+**`extract-duplicate.test.js`** covers CW-04's shape: the advisory lock is the first
+statement of `Guardar extracción`, duplicates get `'duplicate'` rather than `'summarized'`,
+and no claim query can select a duplicate. The race itself needs a real database and was
+run against the live Postgres rather than here: two sessions, each one multi-statement
+query (one implicit transaction, as n8n sends a batch), saving the same hash while the
+first held its transaction open. Without the lock the second failed on the unique key and
+lost its whole batch; with it the second waited ~2s and saved its row as `duplicate` of the
+first. Same-batch duplicates (two items, one transaction) resolve the same way.
+
+**`bill-title.test.js`** covers CW-16: the real `Derivar identidad y etapa` code against
+realistic Cámara, Senado, Asamblea and Concejo titles -- guillemets, curly and straight
+quotes, titles wrapped across lines of extracted text, chamber suffixes -- plus the cases
+that must yield no title (no formula, a formula after a sentence break) or no bill at all
+(a Gaceta citation, "plenaria"). The Gaceta case is verbatim from an agenda in the archive,
+where an earlier draft of the pattern invented bill `PL-250-2026`. It also pins the
+upsert's CW-17 rule -- `estado` changes only when `last_movement_at` does not go back --
+which was exercised against the live Postgres in a rolled-back transaction: a late
+radicación dated before a segundo debate left the stage at segundo debate.
+
+**`timezone.test.js`** covers the workflow half of CW-20: no SQL in the four
+extract/summarize/bills/digest workflows uses a session-time-zone date (`CURRENT_DATE`,
+`now()::date`, `date_trunc` on `now()`), and wf-bills' derived `event_date` / fallback
+`session_date` stay on the Bogotá day across the 19:00-midnight window where UTC has
+already rolled over.
+
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
 whichever file was read last, which is how an earlier version of the split test reported
 four confident false failures.
 
-These cover the provider abstraction only. Everything else about the workflows is still
+Apart from the files named for a specific issue, these cover the provider abstraction only. Everything else about the workflows is still
 verified by running them in a real n8n — see `../README.md`.
