@@ -1,0 +1,110 @@
+# Real video titles and the outcome wf-ingest-video must give each one.
+# Format: channel|youtube_id|expected|title  (expected: a body, body+joint, or -reason)
+# CONGRESO: Canal Congreso Colombia /streams tab, 60 newest, yt-dlp 2026-09-26.
+# CAMARA, CONCEJO_CARTAGENA: those channels' items as stored in `videos` on 2026-09-20.
+# SENADO_DB: Canal Congreso items stored under the Senado before CW-26, read as CONGRESO.
+CONGRESO|cmznMP4ol5c|-live|CANAL CONGRESO COLOMBIA SEÑAL EN VIVO
+CONGRESO|OPzLQeNEEc4|-unattributed|Audiencia Pública Territorial "Minería criminal e ilegal y respuesta integral en el Tolima" 16-09-26
+CONGRESO|kYHLmoDjy5Q|senado|COMISIÓN SÉPTIMA  SENADO DE LA REPÚBLICA   - 24 de Septiembre de  2026
+CONGRESO|0o6Ij02wazQ|camara|COMISIÓN PRIMERA DE CÁMARA   - AUDIENCIA PÚBLICA PROYECTO DE LEY 029  -  24 de Septiembre de  2026
+CONGRESO|CrHDruErqYA|-unattributed|SESIÓN DE DIÁLOGO SOBRE RESULTADOS MISIONALES DE LA JEP   24 de Septiembre de  2026
+CONGRESO|VkqZBVw4gX0|senado+joint|COMISIONES ECONÓMICAS CONJUNTAS  SENADO Y CÁMARA DE REPRESENTANTES   23 de Septiembre de  2026
+CONGRESO|lfbKdi4WZDA|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 23 DE SEPTIEMBRE DE 2026
+CONGRESO|oerrE-EbBag|camara|PLENARIA DE LA CÁMARA DE REPRESENTANTES - 23 DE SEPTIEMBRE DE 2026
+CONGRESO|_Q45JmRMITU|-unattributed|COMISIÓN ORDENAMIENTO TERRITORIAL   - 23 de Septiembre de  2026
+CONGRESO|RXf9gs4_ptU|-english|SEVENTH COMMISSION SENATE OF THE REPUBLIC - September 23, 2026
+CONGRESO|8-WIQPa-HYE|-english|BEFORE THE PLENARY SESSION - September 23, 2026
+CONGRESO|yWqPDVzynHQ|senado+joint|COMISIONES ECONÓMICAS CONJUNTAS  SENADO Y CÁMARA DE REPRESENTANTES   22 de Septiembre de  2026
+CONGRESO|J3rwpaXillo|camara|PLENARIA DE LA CÁMARA DE REPRESENTANTES - 22 DE SEPTIEMBRE DE 2026
+CONGRESO|0Qouk8NXC-8|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 22 DE SEPTIEMBRE DE 2026
+CONGRESO|Ssii-d9Gotw|senado|COMISIÓN SÉPTIMA  SENADO DE LA REPÚBLICA   - 22 de Septiembre de  2026
+CONGRESO|K_vxlv4HCEE|-english|BICAMERAL ACCIDENTAL COMMISSION FOR EARTHQUAKE VICTIMS September 22, 2026
+CONGRESO|3ov0xbOJIJM|senado|COMISIÓN PRIMERA  SENADO DE LA REPÚBLICA  MESA  TÉCNICA AGUA PARA IPIALES  21 de Septiembre de  2026
+CONGRESO|9LSOU2-UHEw|-not_session|XXXIII CONCURSO NACIONAL DE LA CANCIÓN INÉDITA  JOSÉ A. MORALES  Septiembre 19 de 2026
+CONGRESO|hmXSU2rN3EU|-unattributed|AUDIENCIA PÚBLICA PRESUPUESTO GENERAL DE LA NACIÓN 2027 - H.R. JUAN LORETO GÓMEZ 17 DE SEPT DE 2026
+CONGRESO|9_IILEt6W1s|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 16 DE SEPTIEMBRE DE 2026
+CONGRESO|DL6lHbtaSbc|camara|PLENARIA DE LA CÁMARA DE REPRESENTANTES - 16 DE SEPTIEMBRE DE 2026
+CONGRESO|4KyV2G5Uyxw|-english|BEFORE THE PLENARY SESSION - September 16, 2026
+CONGRESO|M8Bungfrkhs|camara|COMISIÓN PRIMERA DE LA CÁMARA DE REPRESENTANTES  - 16 de Septiembre de  2026
+CONGRESO|1e7JWVL8F1Q|-not_session|FORO VÍA AL LLANO - UNA CONEXIÓN ESTRATÉGICA PARA COLOMBIA - 16 DE SEPTIEMBRE DE 2026
+CONGRESO|V_4_ju6rvYM|-english|FIRST CONSTITUTIONAL COMMISSION HOUSE OF REPRESENTATIVES September 16, 2026
+CONGRESO|6tQfEjN3NuY|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 15 DE SEPTIEMBRE DE 2026
+CONGRESO|H9rkd9nFLAA|-english|HOUSE OF REPRESENTATIVES PLENARY SESSION - SEPTEMBER 15, 2026
+CONGRESO|ZoSlETVOiKo|-english|BEFORE THE PLENARY SESSION - September 15, 2026
+CONGRESO|DlVY8JMPxnE|-english|OVERSIGHT AND MONITORING COMMISSION FOR PUBLIC CONTROL AGENCIES September 15, 2026
+CONGRESO|p2qYo4bGa_A|-english|FAO BICAMERAL COMMISSION / CONSTITUTION HALL / SEPTEMBER 15, 2026
+CONGRESO|_L1YCgRrdTU|-unattributed|COMISION ACCIDENTAL BICAMERAL DAMNIFICADOS POR EL TERREMOTO 15 de Septiembre de 2026
+CONGRESO|PA6hXveqMf4|senado|COMISIÓN SÉPTIMA DE SENADO - Septiembre 15 de 2026.
+CONGRESO|CZcpsLJsBtI|senado+joint|COMISIONES ECONÓMICAS CONJUNTAS  SENADO Y CÁMARA DE REPRESENTANTES  14 de Septiembre de  2026
+CONGRESO|KE1a5tlnP7k|senado|COMISIÓN TERCERA DE SENADO - MESA TÉCNICA. Septiembre 10 de 2026.
+CONGRESO|Qs5ikOvQUvE|senado|COMISIÓN SÉPTIMA DE SENADO - MESA TÉCNICA. Septiembre 10 de 2026.
+CONGRESO|lgRlAl2WEig|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 09 DE SEPTIEMBRE DE 2026
+CONGRESO|Hz90RMoK_No|camara|PLENARIA DE LA CÁMARA DE REPRESENTANTES - 09 DE SEPTIEMBRE DE 2026
+CONGRESO|pASsQGoiggo|-english|BEFORE THE PLENARY SESSION - September 09, 2026
+CONGRESO|48Mhc657aX0|senado+joint|COMISIONES ECONÓMICAS CONJUNTAS  SENADO Y CÁMARA DE REPRESENTANTES  9 de Septiembre de  2026
+CONGRESO|-hai4ItAJOs|senado|COMISIÓN SÉPTIMA DE SENADO - Septiembre 09 de 2026.
+CONGRESO|eILawjIyEdQ|-english|SEP 9, 2026 ETHICS AND CONGRESSIONAL STATUTE COMMISSION
+CONGRESO|0_5CaokwXkY|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 08 DE SEPTIEMBRE DE 2026
+CONGRESO|0UsHSmQ6Hbg|-english|HOUSE OF REPRESENTATIVES PLENARY SESSION - SEPTEMBER 8, 2026
+CONGRESO|raEZYIMCLYQ|-english|CONGRESS OF THE REPUBLIC'S COMMISSION ON THE EQUITY OF WOMEN September 08, 2026.
+CONGRESO|SplLpIDQMqQ|-english|BEFORE THE PLENARY SESSION - September 08, 2026
+CONGRESO|ljf0a_slSVM|-english|BICAMERAL ACCIDENTAL COMMISSION September 8, 2026
+CONGRESO|yPM4G9ACHFw|senado+joint|COMISIONES ECONÓMICAS CONJUNTAS  SENADO Y CÁMARA DE REPRESENTANTES  8 de Septiembre de  2026
+CONGRESO|jArdEaJ49hE|-english|BICAMERAL ACCIDENTAL COMMISSION September 8, 2026
+CONGRESO|qxEJt7YD7RI|senado|COMISIÓN SEXTA DE SENADO - Septiembre 08 de 2026.
+CONGRESO|JtKdCul_uGw|-english|SENATE PEACE COMMISSION - September 08, 2026.
+CONGRESO|noLyuIB1f0M|-english|PUBLIC HEARING ON THE AMENDMENT AND TRANSFORMATION OF THE NATIONAL TRAFFIC CODE - SEPTEMBER 7, 2026
+CONGRESO|bpOHBLGwLIs|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 02 DE SEPTIEMBRE DE 2026
+CONGRESO|D1DicDAOBok|senado|COMISIÓN SÉPTIMA DE SENADO - Septiembre 02 de 2026.
+CONGRESO|xTbvlPpqp4k|senado|COMISIÓN SEXTA DE SENADO - ANDICOM - Septiembre 02 de 2026
+CONGRESO|UMNChstQE18|-english|JOINT ECONOMIC COMMITTEES SENATE AND HOUSE OF REPRESENTATIVES September 2, 2026
+CONGRESO|5jrA01tX0h8|camara|PLENARIA DE LA CÁMARA DE REPRESENTANTES - 01 DE SEPTIEMBRE DE 2026
+CONGRESO|1mZAf9_XPt8|senado|PLENARIA  DEL SENADO DE LA REPÚBLICA - 01 DE SEPTIEMBRE DE 2026
+CONGRESO|za7-OWp87ls|senado+joint|COMISIONES ECONÓMICAS CONJUNTAS  SENADO Y CÁMARA DE REPRESENTANTES  1 de Septiembre de  2026
+CONGRESO|Zc3iV0nCLsw|-unattributed|COMISIÓN BICAMERAL TERREMOTO SEPTIEMBRE 01 / 2026
+CONGRESO|aFfadtVOr3g|-english|AFRO-COLOMBIAN LEGAL COMMISSION - HOUSE OF REPRESENTATIVES - SEPTEMBER 01, 2026
+CAMARA|2Z66hJzwQXE|-programme|Frecuencia Legislativa - Emisión sábado 19 de septiembre de 2026
+CAMARA|4Vr1_m1brAk|camara|Comisiones Económicas Conjuntas: Monto Presupuesto Gral. de la Nación 2027 - 14/09/2026
+CAMARA|7J6LDTc-8tw|camara|Plenaria Cámara de Representantes: Moción de Censura MinVivienda  - 15/09/2026
+CAMARA|7Mr6D514DF8|camara|Comisiones Económicas Conjuntas: Presupuesto Gral. de la Nación 2027 - 09/09/2026
+CAMARA|92CprHQ4Nk0|-programme|#NCR Emision Jueves 10 de Septiembre del 2026
+CAMARA|DQveBFylmVI|camara|Plenaria Cámara de Representantes: Proyectos de Ley  - 09/09/2026
+CAMARA|DwmO-wTZTKg|-programme|En pocas palabras - Representante Hernando Gonzáles 05/09/2026 Capitulo 2
+CAMARA|Kx6CWoIsVsw|-programme|Frecuencia Legislativa - Emisión sábado 5 de septiembre de 2026
+CAMARA|OGl4rtasC08|-not_session|LUCES, CÁMARA Y REGIÓN Temporada 1 - Capitulo 11
+CAMARA|RoukO3Z90MY|-programme|#NCR Emisión jueves 3 de septiembre de 2026
+CAMARA|dWzMfj8RpZM|camara|Plenaria Cámara de Representantes: Proyectos de Ley  - 08/09/2026
+CAMARA|j8mk1kf0-u0|-programme|Semana en Cámara - Viernes 11 de septiembre.
+CAMARA|m2fVXItYuYI|-programme|En Pocas Palabras - Representante Julio Roberto Salazar 29/08/2026 Capitulo 1
+CAMARA|mfBgKWpFVkc|camara|Plenaria Cámara de Representantes: Proyectos de Ley  - 16/09/2026
+CAMARA|rPVamtRvaSE|-programme|#NCR Emisión Jueves 17 de Septiembre del 2026
+CONCEJO_CARTAGENA|5R_y_Ofl4vM|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 30 de 2026.
+CONCEJO_CARTAGENA|6kiqG84VIb0|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 24 de 2026
+CONCEJO_CARTAGENA|EADOpiBYm_E|concejo|Clausura de Sesiones extraordinarias del Concejo Distrital de Cartagena - Septiembre 5 de 2026
+CONCEJO_CARTAGENA|Hgh8lkl1HNc|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Septiembre 1 de 2026
+CONCEJO_CARTAGENA|QHqIg99cUD4|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 31 de 2026.
+CONCEJO_CARTAGENA|Xqigd7Na7QY|concejo|Clausura de Sesiones extraordinarias del Concejo Distrital de Cartagena - Septiembre 5 de 2026
+CONCEJO_CARTAGENA|Yov-dUSY-SU|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 27 de 2026.
+CONCEJO_CARTAGENA|axCInKRjZ2E|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 28 de 2026.
+CONCEJO_CARTAGENA|jFiO8QB8Yps|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 26 de 2026
+CONCEJO_CARTAGENA|lCrkJ7pQ_vo|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 25 de 2026
+CONCEJO_CARTAGENA|mIVOoLD3nek|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 29 de 2026.
+CONCEJO_CARTAGENA|oFSxR40Vlyw|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Septiembre 3 de 2026
+CONCEJO_CARTAGENA|rXpprb7BKyM|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Septiembre 2 de 2026
+CONCEJO_CARTAGENA|sTLmDUAk60Q|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Agosto 22 de 2026
+CONCEJO_CARTAGENA|vaNaC5VgU4M|concejo|Sesión Plenaria del Concejo Distrital de Cartagena - Septiembre 4 de 2026
+SENADO_DB|0eOz2ZuXGuY|-not_session|Historias con sabor a Colombia I Escuela Nacional de Entrenamiento Policial (CENOP)
+SENADO_DB|1e7JWVL8F1Q|-not_session|FORO VÍA AL LLANO - UNA CONEXIÓN ESTRATÉGICA PARA COLOMBIA - 16 DE SEPTIEMBRE DE 2026
+SENADO_DB|6Fiafix8mp4|-programme|En la mesa I Presidente entrega balance de moción de censura a Mindefensa
+SENADO_DB|9LSOU2-UHEw|-not_session|XXXIII CONCURSO NACIONAL DE LA CANCIÓN INÉDITA  JOSÉ A. MORALES  Septiembre 19 de 2026
+SENADO_DB|DL6lHbtaSbc|camara|PLENARIA DE LA CÁMARA DE REPRESENTANTES - 16 DE SEPTIEMBRE DE 2026
+SENADO_DB|F3s2g_aCgxQ|-programme|Noticiero de Cámara I Estados Unidos descertifica a Colombia
+SENADO_DB|QKyuouNbXfw|-not_session|Semana del presidente Honorio Henriquez I Ministro de defensa a moción de censura
+SENADO_DB|XFCWAfkmNgM|-programme|Noticiero del Senado I Reacciones a descertidicación
+SENADO_DB|ZbbFgGK-RQw|-programme|En pocas palabras I H.R Elizabeth Jay-Pang Diaz
+SENADO_DB|ZtV2_LSdGuo|-programme|Un café en el Congreso I Fabian Espinosa
+SENADO_DB|hmXSU2rN3EU|-unattributed|AUDIENCIA PÚBLICA PRESUPUESTO GENERAL DE LA NACIÓN 2027 - H.R. JUAN LORETO GÓMEZ 17 DE SEPT DE 2026
+SENADO_DB|j302aAnfNds|-programme|Comisiones al día I Aprobación en primer debate del PNG 2027
+SENADO_DB|k3cNtlXkRWc|-programme|Frecuencia legislativa I Regulación de la IA en colombia
+SENADO_DB|rP5HoLifS_M|-programme|FL 18 de sept I Piden recortar recursos de la JEP
+SENADO_DB|uRqprIR9Kig|-programme|FL 17 de sept I Debate moción de censura Mindefensa

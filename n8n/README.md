@@ -26,8 +26,11 @@ LLM_CLASSIFIER_BASE_URL=
 LLM_CLASSIFIER_API_KEY=
 
 SENADO_AGENDA_URL=https://www.secretariasenado.gov.co/index.php/orden-del-dia-senado
+# Canal Congreso Colombia carries both chambers; see "YouTube channel IDs" below.
+YOUTUBE_CHANNEL_CONGRESO=UCJfKMFp7dtO8mpHT56X0kJQ
 YOUTUBE_CHANNEL_CAMARA=
 YOUTUBE_CHANNEL_SENADO=
+# Leave blank: the Asamblea de Bolívar has no videos on YouTube (CW-29).
 YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR=
 YOUTUBE_CHANNEL_CONCEJO_CARTAGENA=
 NODE_FUNCTION_ALLOW_BUILTIN=crypto
@@ -158,15 +161,142 @@ Assign this credential to every node whose type is Postgres. No credential ident
 4. `wf-bills.json` — derives project identities and procedural events and links agendas/actas into sessions.
 5. `wf-digest.json` — runs at 06:00 America/Bogota.
 6. `wf-ingest-senado.json` — isolated Joomla ingest. A zero-link run writes an error to `source_cursors`, which the web UI surfaces.
-7. `wf-ingest-video.json` — enable only after channel IDs have been resolved and entered.
+7. `wf-ingest-video.json` — enable only after channel IDs have been resolved and entered. Each channel keeps a `source_cursors` row per body, and an empty feed writes an error there the same way the Senado ingest does (see "Video feed cursors" below).
 
 The JSON files default to timezone `America/Bogota` and are deliberately inactive.
+
+The hourly ingest schedules are staggered on off-round minutes so no two sources are hit at
+once: `:07` Cámara, `:19` Asamblea, `:31` Concejo (all `wf-ingest-wp`), `:43` Senado, `:53`
+video. Keep them apart if you add a source; `n8n/tests/ingest-schedules.test.js` fails on a
+shared minute or a `:00` start.
 
 The exports use Postgres node version 2.7 because it correctly expands array-valued query parameters. Upgrade n8n before importing if that node version is unavailable in the instance.
 
 ## YouTube channel IDs
 
 Use immutable channel IDs (`UC…`), not handles. Open each official channel, inspect its page source or YouTube RSS link, and enter the corresponding value. Leave an unresolved ID blank; that feed will be skipped.
+
+A feed is a **channel**, not a body. The national plenaries and commissions are broadcast on
+one shared channel, **Canal Congreso Colombia** (`UCJfKMFp7dtO8mpHT56X0kJQ`), which carries
+the Senado *and* the Cámara — the same day's Senado and Cámara plenaries sit side by side in
+its feed. Put that channel in `YOUTUBE_CHANNEL_CONGRESO`, not in `YOUTUBE_CHANNEL_SENADO`.
+Every video's body is then taken from its title (CW-26):
+
+| Variable | Body of a video |
+|---|---|
+| `YOUTUBE_CHANNEL_CONGRESO` | From the title: `SENADO` -> Senado, `CÁMARA` / `REPRESENTANTES` -> Cámara. A title naming neither is **not ingested** — there is no correct body to file it under. |
+| `YOUTUBE_CHANNEL_CAMARA`, `YOUTUBE_CHANNEL_SENADO` | From the title when it names a chamber, otherwise the channel's own body. Only for a chamber's *own* channel. |
+| `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR`, `YOUTUBE_CHANNEL_CONCEJO_CARTAGENA` | Always the channel's body. Titles are not consulted — "Cámara" there is the Cámara de Comercio. |
+
+Matching ignores accents and case (`CÁMARA`, `Cámara`, `CAMARA` are the same). A joint
+session that names both chambers — *Comisiones Económicas Conjuntas Senado y Cámara* — is
+filed once, under the channel's own body if it has one and otherwise under the Senado, and
+carries `metadata.attribution = 'joint'` plus both ids in `metadata.joint_body_ids`. Every
+video records how it was attributed in `videos.metadata.attribution` (`title`, `channel` or
+`joint`).
+
+If the same channel ID is entered under two variables it is polled once, as a shared channel.
+That covers an existing deployment that put Canal Congreso in `YOUTUBE_CHANNEL_SENADO`; moving
+it to `YOUTUBE_CHANNEL_CONGRESO` is still the right configuration, because a chamber variable
+falls back to that chamber for any title that names neither.
+
+The feed only re-files a video it can still see — the 15 most recent. Videos filed under the
+Senado before this change, and already out of the window, can be moved once by hand:
+
+```sql
+UPDATE videos SET body_id = '2e3f84bb-5dcc-47fa-af76-e90ad9e96ef1',
+  metadata = metadata || '{"attribution": "title", "refiled": "CW-26"}'::jsonb
+WHERE body_id = '4b8ea427-3af9-4989-8ae5-36e688871955'
+  AND translate(upper(title), 'ÁÉÍÓÚ', 'AEIOU') ~ '\m(CAMARA|REPRESENTANTES)\M'
+  AND translate(upper(title), 'ÁÉÍÓÚ', 'AEIOU') !~ '\mSENADO\M';
+```
+
+**Leave `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR` blank.** The Asamblea Departamental de Bolívar has
+no video source: `@asambleadebolivar` resolves to `UCX3zzBbab5HVCRXhLO1fzQg`, but that channel
+has no videos tab and its RSS feed returns zero entries (measured 2026-09-20, CW-29). Of the
+four bodies, three have video: the Senado and Cámara through Canal Congreso (and optionally
+the Cámara's own channel), and the Concejo de Cartagena through its own channel. The
+Asamblea's documents still come in through `wf-ingest-wp`. If the channel is entered anyway it
+is polled every hour and raises the zero-result alarm below on every run — which is the
+intended way to notice if it ever starts publishing, but otherwise just noise on the
+Asamblea's row of the source panel.
+
+Sessions are live broadcasts and live on the channel's `/streams` tab, not `/videos`. The RSS
+feed includes them; a listing of `/videos` would miss every session.
+
+## Which videos are ingested
+
+Only legislative sessions are transcribed and summarised (CW-28). Every RSS entry is checked
+on its accent- and case-folded title before anything is inserted, and an entry that fails is
+not written to `videos` at all:
+
+| Reason | Rule | Example |
+|---|---|---|
+| `live` | The 24/7 channel signal — a perpetual stream yt-dlp would never finish | `CANAL CONGRESO COLOMBIA SEÑAL EN VIVO` |
+| `english` | English words (`COMMISSION`, `PLENARY`, `SENATE`, English month names, …) and no Spanish session or body word — a dub of a session already ingested in Spanish | `SEVENTH COMMISSION SENATE OF THE REPUBLIC - September 23, 2026` |
+| `programme` | Starts with a channel programme's name, including those that contain a session word | `Comisiones al día I …`, `ANTES DE LA PLENARIA - …`, `FL 25 de sept I …`, `#NCR Emisión …` |
+| `not_session` | None of `PLENARIA`, `COMISIÓN(ES)`, `SESIÓN(ES)`, `AUDIENCIA` | `FORO VÍA AL LLANO - …`, `XXXIII CONCURSO NACIONAL DE LA CANCIÓN INÉDITA …` |
+| `unattributed` | On the shared channel, a session whose title names neither chamber (CW-26) | `COMISIÓN ORDENAMIENTO TERRITORIAL - 23 de Septiembre de 2026` |
+
+Measured on the 60 newest items of Canal Congreso's `/streams` tab (2026-09-26): 31
+ingested (18 Senado, 7 Cámara, 6 joint sessions), 20 English dubs, 6 unattributed, 2
+non-session events, 1 live signal. Its RSS feed the same day: 5 of 15 ingested, 7
+programmes, 3 unattributed. These titles, with their expected outcomes, are the fixture in
+`n8n/tests/fixtures/video-titles.txt`.
+
+Rejections are not written to `videos`, so nothing is transcribed for them, but they are
+not invisible either: each run's `ingestion_runs.metadata.rejected_items` lists every one
+with its id, title and reason, and `source_cursors.metadata.last_run.rejected` holds the
+counts. To review what was filtered:
+
+```sql
+SELECT r.started_at, i->>'reason' AS reason, i->>'title' AS title, i->>'external_id' AS id
+FROM ingestion_runs r, jsonb_array_elements(r.metadata->'rejected_items') i
+WHERE r.workflow = 'wf-ingest-video' AND r.started_at > now() - interval '1 day'
+ORDER BY r.started_at DESC;
+```
+
+The same items reappear in every run while they stay in the 15-item window, so expect
+repeats. Videos ingested before this filter existed stay in `videos`; it does not delete.
+The RSS feed does not say whether an item is live, so the live signal is recognised by its
+title only. A session title in English only, with no Spanish counterpart, would be dropped
+as a dub.
+
+## Video feed cursors
+
+YouTube's RSS feed returns the 15 newest items and cannot be paged, so the video ingest keeps
+the evidence the WordPress and Senado ingests already keep (CW-27). On every run, each
+channel writes:
+
+- a `source_cursors` row per body it files videos for, keyed `(body_id, 'youtube:<channel_id>')`
+  — one row for a body's own channel, one each for the Senado and Cámara on
+  `YOUTUBE_CHANNEL_CONGRESO`. `last_seen_at` is the newest video filed for that body,
+  `last_success_at` the last run that got a non-empty feed, and `metadata.last_run` the
+  counts from that run. The homepage source panel groups every cursor by body, so a video
+  feed's `last_error` shows on its body's row with no web change; it does not yet list video
+  feeds separately.
+- an `ingestion_runs` row (`workflow = 'wf-ingest-video'`, `body_id` NULL for the shared
+  channel) with entries seen, videos inserted, and every item that was not ingested and why,
+  in `metadata.rejected_items`.
+
+Two conditions are raised in `last_error`, which the source panel shows as needing review:
+
+| Condition | `last_error` | `last_success_at` |
+|---|---|---|
+| The feed returned no entries at all — a dead, wrong or never-used channel (CW-29) | `El feed de YouTube no devolvió entradas; revisar el canal` | not advanced |
+| Even the oldest entry is newer than the newest one the previous run saw: more videos arrived than the 15-item window holds, so some were never seen | `Posible hueco: …; reconciliar` (also recorded in `metadata.last_gap`, and the run's status is `gap`) | advanced |
+| The RSS request failed (DNS, 404, timeout) | the HTTP error, via `Registrar fallo de feed` | not advanced |
+
+A failed RSS request now affects only its own channel; the other feeds and the transcription
+claim still run.
+
+There is no automated reconciliation yet. When a gap is reported, list the deeper history of
+the channel's `/streams` tab and compare against `videos`:
+
+```bash
+yt-dlp --flat-playlist --playlist-end 200 --print '%(id)s|%(title)s' \
+  "https://www.youtube.com/channel/<channel_id>/streams"
+```
 
 ## First-run test
 
