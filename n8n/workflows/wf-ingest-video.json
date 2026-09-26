@@ -7,7 +7,7 @@
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [-850, 0],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "45 * * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "53 * * * *" }] } }
     },
     {
       "id": "video-feeds",

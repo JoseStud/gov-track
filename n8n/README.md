@@ -162,6 +162,11 @@ Assign this credential to every node whose type is Postgres. No credential ident
 
 The JSON files default to timezone `America/Bogota` and are deliberately inactive.
 
+The hourly ingest schedules are staggered on off-round minutes so no two sources are hit at
+once: `:07` Cámara, `:19` Asamblea, `:31` Concejo (all `wf-ingest-wp`), `:43` Senado, `:53`
+video. Keep them apart if you add a source; `n8n/tests/ingest-schedules.test.js` fails on a
+shared minute or a `:00` start.
+
 The exports use Postgres node version 2.7 because it correctly expands array-valued query parameters. Upgrade n8n before importing if that node version is unavailable in the instance.
 
 ## YouTube channel IDs

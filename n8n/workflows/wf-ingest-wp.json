@@ -7,7 +7,7 @@
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [-900, -260],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 * * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "7 * * * *" }] } }
     },
     {
       "id": "trigger-asamblea",
@@ -15,7 +15,7 @@
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [-900, 0],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "10 * * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "19 * * * *" }] } }
     },
     {
       "id": "trigger-concejo",
@@ -23,7 +23,7 @@
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [-900, 260],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "20 * * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "31 * * * *" }] } }
     },
     {
       "id": "config-camara",

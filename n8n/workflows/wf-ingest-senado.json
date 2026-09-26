@@ -7,7 +7,7 @@
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [-760, 0],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "30 * * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "43 * * * *" }] } }
     },
     {
       "id": "senate-cursor",

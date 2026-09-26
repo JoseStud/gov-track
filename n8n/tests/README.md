@@ -6,6 +6,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/provider-response.test.js
     node n8n/tests/provider-split.test.js
     node n8n/tests/summary-model-identity.test.js
+    node n8n/tests/ingest-schedules.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -32,6 +33,11 @@ breaker row is the quiet failure here, not a loud one.
 must be the model that produced it, since that string is part of both the claim predicate
 and the `summary_chunks` uniqueness key. It also asserts the downstream nodes keep
 carrying the value forward rather than re-deriving it from `$env`.
+
+**`ingest-schedules.test.js`** covers CW-19: the five hourly ingest triggers (three
+WordPress, Senado, video) each fire on their own off-round minute — none on `:00`, none on a
+multiple of five, no two sharing a minute, and at least eight minutes between consecutive
+starts — so the government servers and YouTube are never hit in one burst.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
