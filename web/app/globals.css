@@ -84,6 +84,10 @@ button, input { font: inherit; }
 .activity-copy p { margin: 8px 0 12px; max-width: 740px; color: var(--muted); font-size: 14px; line-height: 1.5; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; }
 .tags span { padding: 4px 7px; background: rgba(23, 63, 53, .06); color: var(--forest); font: 500 9px var(--mono); letter-spacing: .06em; text-transform: uppercase; }
+.tags span.tag-warning { background: rgba(217, 101, 79, .12); color: var(--ink); }
+/* Partial-summary disclosure (CW-03). Selectors repeat the containers' own `p` rules so
+   this wins over them; ink on paper, with the coral rule carrying the warning. */
+.coverage-note, .activity-copy p.coverage-note, .brief-item p.coverage-note { max-width: 680px; margin: 0 0 14px; padding-left: 10px; border-left: 2px solid var(--coral); color: var(--ink); font: 500 11px/1.5 var(--mono); letter-spacing: .02em; }
 .activity-row > .source-link { justify-self: end; text-align: right; }
 
 .lower-grid { display: grid; grid-template-columns: 2fr 1fr; }
@@ -151,6 +155,7 @@ button, input { font: inherit; }
 .not-found { min-height: 65vh; padding: 100px 24px; }
 .not-found h1 { margin: 10px 0; font: 700 clamp(42px, 7vw, 78px)/.98 var(--display); letter-spacing: -.06em; }
 .not-found p:not(.eyebrow) { color: var(--muted); }
+.error-retry { padding: 0; border: 0; background: none; cursor: pointer; text-decoration: underline; }
 
 .footer { display: grid; grid-template-columns: 1.5fr 1fr auto; gap: 48px; padding: 48px 24px 28px; background: var(--ink); color: var(--paper); }
 .footer p { max-width: 520px; color: rgba(244, 243, 238, .64); font-size: 13px; line-height: 1.6; }

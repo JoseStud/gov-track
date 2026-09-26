@@ -5,9 +5,15 @@ const dateFormatter = new Intl.DateTimeFormat("es-CO", {
   timeZone: "America/Bogota",
 });
 
+// Date-only values ('2026-09-22', from `date` columns and jsonb) name a Bogotá calendar
+// day. `new Date("2026-09-22")` parses as UTC midnight, which is the previous evening in
+// Bogotá, so anchor them to Bogotá noon instead (CW-20).
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
 export function formatDate(value: string | Date | null): string {
   if (!value) return "Sin fecha";
-  return dateFormatter.format(new Date(value)).replaceAll(".", "");
+  const instant = typeof value === "string" && DATE_ONLY.test(value) ? new Date(`${value}T12:00:00-05:00`) : new Date(value);
+  return dateFormatter.format(instant).replaceAll(".", "");
 }
 
 export function formatRelative(value: string | null): string {
@@ -29,6 +35,23 @@ export function formatCountdown(value: string | null): string {
   if (minutes < 60) return `${minutes} min`;
   const hours = Math.round(minutes / 60);
   return `${hours} h`;
+}
+
+const numberFormatter = new Intl.NumberFormat("es-CO");
+
+/** Disclosure for a summary that read only part of its source (CW-03). The summariser
+ *  stops at a fixed number of chunks and records {truncated, chars_total, chars_covered}
+ *  in summaries.metadata; without this line the reader sees a confident summary with no
+ *  hint that the tail of the record was never read. Returns null when there is nothing
+ *  to disclose. Parsed defensively: metadata is free-form jsonb written by a workflow. */
+export function summaryCoverageNotice(metadata: unknown, source = "del documento"): string | null {
+  if (!metadata || typeof metadata !== "object") return null;
+  const { truncated, chars_total: total, chars_covered: covered } = metadata as Record<string, unknown>;
+  if (truncated !== true) return null;
+  if (typeof total === "number" && typeof covered === "number" && total > 0 && covered < total) {
+    return `Este resumen cubre solo los primeros ${numberFormatter.format(covered)} de ${numberFormatter.format(total)} caracteres ${source}.`;
+  }
+  return `Este resumen cubre solo la primera parte ${source}.`;
 }
 
 // Breaker keys from provider_state. 'llm-classifier' only appears when the classifier

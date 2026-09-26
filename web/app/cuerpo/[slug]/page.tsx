@@ -4,7 +4,14 @@ import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { getBody } from "@/lib/db";
 
-export const dynamic = "force-dynamic";
+// ISR (CW-18). The empty generateStaticParams is what makes a dynamic segment
+// cacheable: nothing is prerendered at build (there is no database there), and each
+// slug is rendered on its first request, then cached and revalidated.
+export const revalidate = 60;
+
+export async function generateStaticParams() {
+  return [];
+}
 
 type Props = { params: Promise<{ slug: string }> };
 
@@ -15,7 +22,7 @@ export async function generateMetadata({ params }: Props): Promise<Metadata> {
 
 export default async function BodyPage({ params }: Props) {
   const { slug } = await params;
-  const body = await getBody(slug).catch(() => null);
+  const body = await getBody(slug);
   if (!body) notFound();
   return (
     <main>

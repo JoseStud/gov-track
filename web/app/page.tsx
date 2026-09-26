@@ -2,13 +2,24 @@ import Link from "next/link";
 import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { SourceLink } from "@/components/SourceLink";
-import { formatCountdown, formatDate, formatRelative, labelDocType, providerLabel } from "@/lib/format";
+import { formatCountdown, formatDate, formatRelative, labelDocType, providerLabel, summaryCoverageNotice } from "@/lib/format";
+import { PHASE_PRODUCTION_BUILD } from "next/constants";
 import { getHomeData } from "@/lib/db";
 
-export const dynamic = "force-dynamic";
+// ISR, not force-dynamic: the archive changes hourly at best (CW-18).
+export const revalidate = 60;
 
 export default async function HomePage() {
   const { available, activities, agendas, bills, sources, health } = await getHomeData();
+  // `next build` prerenders this page, and a Docker build has no database: getHomeData
+  // fails fast (connectionTimeoutMillis) and the build ships the "no disponible" banner,
+  // which goes stale after `revalidate` seconds and is regenerated on the next request.
+  // At runtime, a failed regeneration must not replace a good cached page with that
+  // banner for a minute, so throw: ISR then keeps serving the last successful render
+  // and retries on the next request. Dev has no cache, so it still shows the banner.
+  if (!available && process.env.NODE_ENV === "production" && process.env.NEXT_PHASE !== PHASE_PRODUCTION_BUILD) {
+    throw new Error("Postgres unavailable while regenerating the homepage");
+  }
   const lead = activities[0];
   const briefs = activities.slice(1, 3);
 
@@ -41,6 +52,7 @@ export default async function HomePage() {
               <p className="story-meta">{lead.body_short_name} · {formatDate(lead.published_at)} · {labelDocType(lead.doc_type)}</p>
               <h3>{lead.title}</h3>
               <p className="lead-summary">{lead.tl_dr ?? "Este documento está disponible; su resumen todavía está en proceso."}</p>
+              {lead.tl_dr && <CoverageNote metadata={lead.summary_metadata} />}
               <SourceLink href={lead.file_url || lead.source_url}>Abrir documento original</SourceLink>
             </>
           ) : (
@@ -57,6 +69,7 @@ export default async function HomePage() {
               <p className="story-meta">{item.body_short_name} · {formatDate(item.published_at)}</p>
               <h3>{item.title}</h3>
               <p>{item.tl_dr ?? "Resumen en proceso."}</p>
+              {item.tl_dr && <CoverageNote metadata={item.summary_metadata} />}
               <SourceLink href={item.file_url || item.source_url}>Ver fuente</SourceLink>
             </article>
           )) : <p className="muted-copy">Sin movimientos adicionales por ahora.</p>}
@@ -155,5 +168,10 @@ export default async function HomePage() {
       </section>
     </main>
   );
+}
+
+function CoverageNote({ metadata }: { metadata: unknown }) {
+  const notice = summaryCoverageNotice(metadata);
+  return notice ? <p className="coverage-note">{notice}</p> : null;
 }
 
