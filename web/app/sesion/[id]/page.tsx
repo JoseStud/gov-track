@@ -3,7 +3,12 @@ import { SourceLink } from "@/components/SourceLink";
 import { formatDate } from "@/lib/format";
 import { getSession } from "@/lib/db";
 
-export const dynamic = "force-dynamic";
+// ISR (CW-18); see cuerpo/[slug] for why the empty generateStaticParams is needed.
+export const revalidate = 300;
+
+export async function generateStaticParams() {
+  return [];
+}
 
 export default async function SessionPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;

@@ -3,7 +3,12 @@ import { SourceLink } from "@/components/SourceLink";
 import { formatDate } from "@/lib/format";
 import { getBill } from "@/lib/db";
 
-export const dynamic = "force-dynamic";
+// ISR (CW-18); see cuerpo/[slug] for why the empty generateStaticParams is needed.
+export const revalidate = 300;
+
+export async function generateStaticParams() {
+  return [];
+}
 
 type BillEvent = { id: string; event_date: string; stage: string; description?: string; document_title?: string; document_url?: string };
 

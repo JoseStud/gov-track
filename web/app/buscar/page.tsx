@@ -2,6 +2,7 @@ import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { searchDocuments } from "@/lib/db";
 
+// The one dynamic page: the query string is unbounded, so there is nothing to cache (CW-18).
 export const dynamic = "force-dynamic";
 
 export default async function SearchPage({ searchParams }: { searchParams: Promise<{ q?: string | string[] }> }) {

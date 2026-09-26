@@ -3,12 +3,23 @@ import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { SourceLink } from "@/components/SourceLink";
 import { formatCountdown, formatDate, formatRelative, labelDocType, providerLabel } from "@/lib/format";
+import { PHASE_PRODUCTION_BUILD } from "next/constants";
 import { getHomeData } from "@/lib/db";
 
-export const dynamic = "force-dynamic";
+// ISR, not force-dynamic: the archive changes hourly at best (CW-18).
+export const revalidate = 60;
 
 export default async function HomePage() {
   const { available, activities, agendas, bills, sources, health } = await getHomeData();
+  // `next build` prerenders this page, and a Docker build has no database: getHomeData
+  // fails fast (connectionTimeoutMillis) and the build ships the "no disponible" banner,
+  // which goes stale after `revalidate` seconds and is regenerated on the next request.
+  // At runtime, a failed regeneration must not replace a good cached page with that
+  // banner for a minute, so throw: ISR then keeps serving the last successful render
+  // and retries on the next request. Dev has no cache, so it still shows the banner.
+  if (!available && process.env.NODE_ENV === "production" && process.env.NEXT_PHASE !== PHASE_PRODUCTION_BUILD) {
+    throw new Error("Postgres unavailable while regenerating the homepage");
+  }
   const lead = activities[0];
   const briefs = activities.slice(1, 3);
 
