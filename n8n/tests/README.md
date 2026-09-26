@@ -9,6 +9,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/claim-guard.test.js
     node n8n/tests/summary-coverage.test.js
     node n8n/tests/extract-duplicate.test.js
+    node n8n/tests/bill-title.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -63,6 +64,13 @@ query (one implicit transaction, as n8n sends a batch), saving the same hash whi
 first held its transaction open. Without the lock the second failed on the unique key and
 lost its whole batch; with it the second waited ~2s and saved its row as `duplicate` of the
 first. Same-batch duplicates (two items, one transaction) resolve the same way.
+
+**`bill-title.test.js`** covers CW-16: the real `Derivar identidad y etapa` code against
+realistic Cámara, Senado, Asamblea and Concejo titles -- guillemets, curly and straight
+quotes, titles wrapped across lines of extracted text, chamber suffixes -- plus the cases
+that must yield no title (no formula, a formula after a sentence break) or no bill at all
+(a Gaceta citation, "plenaria"). The Gaceta case is verbatim from an agenda in the archive,
+where an earlier draft of the pattern invented bill `PL-250-2026`.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
