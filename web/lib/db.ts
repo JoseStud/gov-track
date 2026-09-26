@@ -1,5 +1,11 @@
-import { Pool, type QueryResultRow } from "pg";
+import { Pool, types, type QueryResultRow } from "pg";
 import type { Activity, Agenda, BillMovement, Body, PipelineHealth, SourceStatus } from "./types";
+
+// A Postgres `date` is a calendar day, not an instant. node-postgres turns it into a
+// Date at local midnight of the Node process -- UTC in the container -- which the
+// America/Bogota formatter then renders as the previous evening, one day early
+// (CW-20). Keep it as the 'YYYY-MM-DD' string; formatDate reads that as a Bogotá day.
+types.setTypeParser(types.builtins.DATE, (value: string) => value);
 
 declare global {
   var congresoPool: Pool | undefined;
@@ -56,7 +62,9 @@ export async function getHomeData(): Promise<{
         FROM sessions s
         JOIN bodies b ON b.id = s.body_id
         LEFT JOIN documents d ON d.id = s.agenda_document_id
-        WHERE s.session_date >= CURRENT_DATE
+        -- Not CURRENT_DATE: that follows the server timezone (UTC), which is already
+        -- tomorrow from 19:00 Bogotá and drops today's sessions a day early (CW-20).
+        WHERE s.session_date >= (now() AT TIME ZONE 'America/Bogota')::date
         ORDER BY s.session_date ASC
         LIMIT 6
       `),

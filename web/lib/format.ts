@@ -5,9 +5,15 @@ const dateFormatter = new Intl.DateTimeFormat("es-CO", {
   timeZone: "America/Bogota",
 });
 
+// Date-only values ('2026-09-22', from `date` columns and jsonb) name a Bogotá calendar
+// day. `new Date("2026-09-22")` parses as UTC midnight, which is the previous evening in
+// Bogotá, so anchor them to Bogotá noon instead (CW-20).
+const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
+
 export function formatDate(value: string | Date | null): string {
   if (!value) return "Sin fecha";
-  return dateFormatter.format(new Date(value)).replaceAll(".", "");
+  const instant = typeof value === "string" && DATE_ONLY.test(value) ? new Date(`${value}T12:00:00-05:00`) : new Date(value);
+  return dateFormatter.format(instant).replaceAll(".", "");
 }
 
 export function formatRelative(value: string | null): string {
