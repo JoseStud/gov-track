@@ -10,6 +10,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/summary-coverage.test.js
     node n8n/tests/extract-duplicate.test.js
     node n8n/tests/bill-title.test.js
+    node n8n/tests/timezone.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -74,6 +75,12 @@ where an earlier draft of the pattern invented bill `PL-250-2026`. It also pins 
 upsert's CW-17 rule -- `estado` changes only when `last_movement_at` does not go back --
 which was exercised against the live Postgres in a rolled-back transaction: a late
 radicación dated before a segundo debate left the stage at segundo debate.
+
+**`timezone.test.js`** covers the workflow half of CW-20: no SQL in the four
+extract/summarize/bills/digest workflows uses a session-time-zone date (`CURRENT_DATE`,
+`now()::date`, `date_trunc` on `now()`), and wf-bills' derived `event_date` / fallback
+`session_date` stay on the Bogotá day across the 19:00-midnight window where UTC has
+already rolled over.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to

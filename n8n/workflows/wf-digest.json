@@ -17,7 +17,7 @@
       "position": [-360, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT b.id AS body_id, b.name AS body_name, CURRENT_DATE AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0 AND NOT provider_cooling_down('llm');",
+        "query": "-- CW-20: the digest date is today in Bogotá. CURRENT_DATE is today in the session time zone\n-- (UTC here), which has already rolled over from 19:00 Bogotá onwards.\nSELECT b.id AS body_id, b.name AS body_name, (now() AT TIME ZONE 'America/Bogota')::date AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0 AND NOT provider_cooling_down('llm');",
         "options": {}
       }
     },
