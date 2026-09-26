@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import html
 import ipaddress
 import os
@@ -17,7 +18,34 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field, HttpUrl
 from pypdf import PdfReader
 
-app = FastAPI(title="Congreso Watch extractor", version="0.1.0")
+# The key is the only access control on endpoints that fetch arbitrary allow-listed URLs
+# and burn several cores per call. It used to be skipped when unset, so a missing
+# variable silently served the API open. Now a bad key stops the process from booting.
+_MIN_API_KEY_LENGTH = 32
+_PLACEHOLDER_API_KEYS = frozenset({"change-me-too", "change-me"})
+
+
+def _expected_api_key() -> str:
+    key = os.getenv("EXTRACTOR_API_KEY", "")
+    if key in _PLACEHOLDER_API_KEYS:
+        raise RuntimeError("EXTRACTOR_API_KEY is still the placeholder; generate one with `openssl rand -hex 32`")
+    if len(key) < _MIN_API_KEY_LENGTH:
+        raise RuntimeError(
+            f"EXTRACTOR_API_KEY must be set to at least {_MIN_API_KEY_LENGTH} characters; "
+            "generate one with `openssl rand -hex 32`"
+        )
+    return key
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    # Raising here makes uvicorn exit non-zero, so a misconfigured container restarts
+    # visibly instead of answering requests.
+    _expected_api_key()
+    yield
+
+
+app = FastAPI(title="Congreso Watch extractor", version="0.1.0", lifespan=_lifespan)
 
 
 class PdfRequest(BaseModel):
@@ -129,8 +157,10 @@ def _validate_url(url: str) -> None:
 
 
 def _require_api_key(x_api_key: str | None = Header(default=None)) -> None:
-    expected = os.getenv("EXTRACTOR_API_KEY", "")
-    if expected and x_api_key != expected:
+    # Re-validated per request, so even a process that skipped the lifespan check fails
+    # closed (500) rather than open. compare_digest keeps the comparison constant-time.
+    expected = _expected_api_key()
+    if not x_api_key or not hmac.compare_digest(x_api_key.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 

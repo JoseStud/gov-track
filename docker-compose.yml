@@ -24,7 +24,9 @@ services:
       context: ./services/extractor
     restart: unless-stopped
     environment:
-      EXTRACTOR_API_KEY: ${EXTRACTOR_API_KEY:-change-me-too}
+      # Required, no default: the extractor refuses to boot on a missing, short (<32) or
+      # placeholder key. Generate one with `openssl rand -hex 32`.
+      EXTRACTOR_API_KEY: ${EXTRACTOR_API_KEY:?set EXTRACTOR_API_KEY in .env (openssl rand -hex 32)}
       APP_USER_AGENT: ${APP_USER_AGENT:-CongresoWatch/0.1}
       ALLOWED_DOWNLOAD_HOSTS: ${ALLOWED_DOWNLOAD_HOSTS:-camara.gov.co,secretariasenado.gov.co,asambleadebolivar.gov.co,concejodistritaldecartagena.gov.co,youtube.com,www.youtube.com,youtu.be,googlevideo.com}
       MAX_DOWNLOAD_MB: ${MAX_DOWNLOAD_MB:-100}
