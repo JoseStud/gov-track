@@ -154,7 +154,7 @@ Assign this credential to every node whose type is Postgres. No credential ident
 
 1. `wf-ingest-wp.json` — one workflow, three staggered schedules. The HTTP node paginates the WordPress REST feed and waits 1.1 seconds between pages.
 2. `wf-extract.json` — claims one PDF, hashes it, tries n8n extraction, sends short/empty results to OCR, then classifies the title. The `crypto` built-in is required by its Code node.
-3. `wf-summarize.json` — map/reduce structured Spanish summaries for documents and videos. Its uniqueness key prevents repeat model charges for the same input hash/model.
+3. `wf-summarize.json` — map/reduce structured Spanish summaries for documents and videos. Its uniqueness key prevents repeat model charges for the same input hash/model. Input is capped at 16 overlapping chunks, which reach **183,000 characters**; anything longer is summarized from that prefix only, and every summary records its coverage in `summaries.metadata` (`truncated`, `chars_total`, `chars_covered`) so the cut is never silent. Requires migration `010`.
 4. `wf-bills.json` — derives project identities and procedural events and links agendas/actas into sessions.
 5. `wf-digest.json` — runs at 06:00 America/Bogota.
 6. `wf-ingest-senado.json` — isolated Joomla ingest. A zero-link run writes an error to `source_cursors`, which the web UI surfaces.

@@ -7,6 +7,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/provider-split.test.js
     node n8n/tests/summary-model-identity.test.js
     node n8n/tests/claim-guard.test.js
+    node n8n/tests/summary-coverage.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -42,6 +43,16 @@ guard's true branch is the only way into the first work node, its false branch i
 and the condition rejects the placeholder but passes a claimed row. It also pins down why
 `wf-digest` needs no guard -- its collector is a plain `SELECT`, which n8n does answer with
 zero items.
+
+**`summary-coverage.test.js`** covers CW-03. It runs the real `Crear fragmentos`,
+`Validar resumen parcial`, `Agrupar fragmentos` and `Preparar guardado` code, simulates the
+two SQL hops in between (`Guardar fragmento`, `Reunir fragmentos`) from their own `SELECT`
+lists and `queryReplacement`, and asserts that `truncated` / `chars_total` /
+`chars_covered` reach the `metadata` parameter of the save -- on a cold run, a partial
+resume, and a full resume that skips the map stage. Those SQL hops are the reason for the
+simulation: they rebuild the item from their column lists, so a field not selected there is
+silently dropped, and only an end-to-end walk notices. The arithmetic cases pin the real
+ceiling at 183,000 characters (the chunks overlap), not the 192,000 the issue quotes.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
