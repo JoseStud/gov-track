@@ -6,7 +6,7 @@
       "name": "Cada 10 minutos",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [-700, 0],
+      "position": [-920, 0],
       "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 10 }] } }
     },
     {
@@ -14,12 +14,21 @@
       "name": "Reclamar documento resumido",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [-470, 0],
+      "position": [-690, 0],
       "parameters": {
         "operation": "executeQuery",
         "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'summarized' AND coalesce((metadata->>'bill_events_processed')::boolean, false) = false\n    AND attempts < 3\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-bills', attempts = d.attempts + 1 FROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.body_id, d.title, d.raw_text, d.doc_type, d.published_at, d.attempts;",
         "options": {}
       }
+    },
+    {
+      "id": "if-claimed",
+      "name": "¿Hay documento reclamado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-470, 0],
+      "notes": "CW-44: a zero-row claim answers {\"success\": true} rather than no items. Stop here so an idle run ends cleanly instead of deriving events for a row that does not exist.",
+      "parameters": { "conditions": { "options": { "caseSensitive": true, "typeValidation": "strict" }, "conditions": [{ "leftValue": "={{ Boolean($json.id) }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true } }], "combinator": "and" } }
     },
     {
       "id": "derive-events",
@@ -81,7 +90,8 @@
   ],
   "connections": {
     "Cada 10 minutos": { "main": [[{"node": "Recuperar leases vencidos", "type": "main", "index": 0}]] },
-    "Reclamar documento resumido": { "main": [[{ "node": "Derivar identidad y etapa", "type": "main", "index": 0 }]] },
+    "Reclamar documento resumido": { "main": [[{ "node": "¿Hay documento reclamado?", "type": "main", "index": 0 }]] },
+    "¿Hay documento reclamado?": { "main": [[{ "node": "Derivar identidad y etapa", "type": "main", "index": 0 }], []] },
     "Derivar identidad y etapa": { "main": [[{"node": "Guardar proyectos y sesión", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Guardar proyectos y sesión": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Recuperar leases vencidos": { "main": [[{"node": "Reclamar documento resumido", "type": "main", "index": 0}]] }

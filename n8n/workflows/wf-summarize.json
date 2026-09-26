@@ -6,7 +6,7 @@
       "name": "Cada 5 minutos",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [-980, 0],
+      "position": [-1200, 0],
       "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 5 }] } }
     },
     {
@@ -14,7 +14,7 @@
       "name": "Reclamar documento extraído",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [-760, -120],
+      "position": [-980, -120],
       "parameters": {
         "operation": "executeQuery",
         "query": "WITH candidate AS (\n  SELECT d.id FROM documents d\n  WHERE d.status = 'extracted' AND d.doc_type IS DISTINCT FROM 'irrelevant'\n    AND d.raw_text IS NOT NULL\n    AND d.attempts < 3\n    AND NOT provider_cooling_down('llm')\n    AND (d.locked_at IS NULL OR d.locked_at < now() - interval '30 minutes')\n    AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.subject_type = 'document' AND s.subject_id = d.id AND s.model = $1 AND s.input_sha256 = d.sha256)\n  ORDER BY d.published_at DESC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 3\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-summarize', attempts = d.attempts + 1 FROM candidate c WHERE d.id = c.id\nRETURNING d.id AS subject_id, 'document'::text AS subject_type, d.sha256 AS input_sha256, d.title, d.raw_text AS content, d.published_at, d.attempts;",
@@ -26,7 +26,7 @@
       "name": "Reclamar video transcrito",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [-760, 120],
+      "position": [-980, 120],
       "parameters": {
         "operation": "executeQuery",
         "query": "WITH candidate AS (\n  SELECT v.id FROM videos v\n  WHERE v.status = 'extracted' AND v.transcript IS NOT NULL\n    AND v.attempts < 3\n    AND NOT provider_cooling_down('llm')\n    AND (v.locked_at IS NULL OR v.locked_at < now() - interval '30 minutes')\n    AND NOT EXISTS (SELECT 1 FROM summaries s WHERE s.subject_type = 'video' AND s.subject_id = v.id AND s.model = $1 AND s.input_sha256 = encode(digest(v.transcript, 'sha256'), 'hex'))\n  ORDER BY v.published_at DESC NULLS LAST FOR UPDATE SKIP LOCKED LIMIT 3\n)\nUPDATE videos v SET locked_at = now(), locked_by = 'wf-summarize', attempts = v.attempts + 1 FROM candidate c WHERE v.id = c.id\nRETURNING v.id AS subject_id, 'video'::text AS subject_type, encode(digest(v.transcript, 'sha256'), 'hex') AS input_sha256, v.title, v.transcript AS content, v.published_at, v.attempts;",
@@ -34,12 +34,21 @@
       }
     },
     {
+      "id": "if-claimed",
+      "name": "¿Hay trabajo reclamado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-780, 0],
+      "notes": "CW-44: a zero-row claim answers {\"success\": true} rather than no items, once per claim node. Stop here so an idle run ends cleanly instead of querying checkpoints for a null subject.",
+      "parameters": { "conditions": { "options": { "caseSensitive": true, "typeValidation": "strict" }, "conditions": [{ "leftValue": "={{ Boolean($json.subject_id) }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true } }], "combinator": "and" } }
+    },
+    {
       "id": "load-chunks",
       "name": "Cargar fragmentos previos",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [
-        -780,
+        -640,
         0
       ],
       "parameters": {
@@ -246,7 +255,7 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [
-        -1150,
+        -1370,
         160
       ],
       "parameters": {
@@ -258,8 +267,9 @@
   ],
   "connections": {
     "Cada 5 minutos": { "main": [[{"node": "Recuperar leases vencidos", "type": "main", "index": 0}]] },
-    "Reclamar documento extraído": { "main": [[{"node": "Cargar fragmentos previos", "type": "main", "index": 0}]] },
-    "Reclamar video transcrito": { "main": [[{"node": "Cargar fragmentos previos", "type": "main", "index": 0}]] },
+    "Reclamar documento extraído": { "main": [[{"node": "¿Hay trabajo reclamado?", "type": "main", "index": 0}]] },
+    "Reclamar video transcrito": { "main": [[{"node": "¿Hay trabajo reclamado?", "type": "main", "index": 0}]] },
+    "¿Hay trabajo reclamado?": { "main": [[{"node": "Cargar fragmentos previos", "type": "main", "index": 0}], []] },
     "Crear fragmentos": { "main": [[{"node": "¿Fragmento pendiente?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Resumir fragmento": { "main": [[{"node": "Validar resumen parcial", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Validar resumen parcial": { "main": [[{"node": "Guardar fragmento", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },

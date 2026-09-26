@@ -6,6 +6,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/provider-response.test.js
     node n8n/tests/provider-split.test.js
     node n8n/tests/summary-model-identity.test.js
+    node n8n/tests/claim-guard.test.js
 
 Both read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -33,10 +34,19 @@ must be the model that produced it, since that string is part of both the claim 
 and the `summary_chunks` uniqueness key. It also asserts the downstream nodes keep
 carrying the value forward rather than re-deriving it from `$env`.
 
+**`claim-guard.test.js`** covers CW-44. A zero-row claim (`WITH ... UPDATE ... RETURNING`)
+comes out of the Postgres node as one `{"success": true}` item, not as no items, so each
+claim-based workflow now routes its claim through an IF on a real identifier. The test
+checks the wiring rather than the node's existence: every claim feeds the guard, the
+guard's true branch is the only way into the first work node, its false branch is empty,
+and the condition rejects the placeholder but passes a claimed row. It also pins down why
+`wf-digest` needs no guard -- its collector is a plain `SELECT`, which n8n does answer with
+zero items.
+
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to
 whichever file was read last, which is how an earlier version of the split test reported
 four confident false failures.
 
-These cover the provider abstraction only. Everything else about the workflows is still
+Apart from the files named for a specific issue, these cover the provider abstraction only. Everything else about the workflows is still
 verified by running them in a real n8n — see `../README.md`.

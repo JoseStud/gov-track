@@ -6,7 +6,7 @@
       "name": "Cada 2 minutos",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [-980, 0],
+      "position": [-1200, 0],
       "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 2 }] } }
     },
     {
@@ -14,12 +14,21 @@
       "name": "Reclamar documento",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [-760, 0],
+      "position": [-980, 0],
       "parameters": {
         "operation": "executeQuery",
         "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND NOT provider_cooling_down($1)\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST, created_at DESC\n  FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
         "options": { "queryReplacement": "={{ [(() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })()] }}" }
       }
+    },
+    {
+      "id": "if-claimed",
+      "name": "¿Hay documento reclamado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-760, 0],
+      "notes": "CW-44: a zero-row claim answers {\"success\": true} rather than no items. Stop here instead of handing that placeholder to Descargar PDF, where it fails and reads as a real error.",
+      "parameters": { "conditions": { "options": { "caseSensitive": true, "typeValidation": "strict" }, "conditions": [{ "leftValue": "={{ Boolean($json.id) }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true } }], "combinator": "and" } }
     },
     {
       "id": "download-pdf",
@@ -196,7 +205,7 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [
-        -980,
+        -1200,
         160
       ],
       "parameters": {
@@ -208,7 +217,8 @@
   ],
   "connections": {
     "Cada 2 minutos": { "main": [[{"node": "Recuperar leases vencidos", "type": "main", "index": 0}]] },
-    "Reclamar documento": { "main": [[{ "node": "Descargar PDF", "type": "main", "index": 0 }]] },
+    "Reclamar documento": { "main": [[{ "node": "¿Hay documento reclamado?", "type": "main", "index": 0 }]] },
+    "¿Hay documento reclamado?": { "main": [[{ "node": "Descargar PDF", "type": "main", "index": 0 }], []] },
     "Descargar PDF": { "main": [[{"node": "Calcular SHA-256", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Calcular SHA-256": { "main": [[{"node": "Extraer texto n8n", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Extraer texto n8n": { "main": [[{"node": "Evaluar texto y título", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
