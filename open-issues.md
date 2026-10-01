@@ -6,7 +6,10 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 16 critical · 6 structural · 4 security · 18 minor.
+**Summary of counts:** 16 critical · 6 structural · 4 security · 18 minor (44 total).
+**Status, 2026-10-01:** 38 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
+rolled out — see the last section.
 
 **Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
 `fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
