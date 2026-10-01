@@ -20,14 +20,15 @@ All database access is centralized in `web/lib/db.ts`. Page components receive s
 
 | Route | Read model | Rendering role |
 |---|---|---|
-| `/` | latest documents, agendas, bill movements, source health | activity-first briefing |
-| `/cuerpo/[slug]` | body metadata and recent documents | per-body archive |
-| `/sesion/[id]` | session, summary, agenda, acta, video | evidence-centered session detail |
-| `/proyecto/[numero]` | bill and ordered events | procedural timeline |
-| `/buscar` | Spanish full-text document search | explicit archive investigation |
+| `/` | latest documents/videos, agendas, bill movements, source health | activity-first briefing |
+| `/cuerpo/[slug]` | body metadata and recent documents/videos | per-body archive |
+| `/sesion/[id]` | session and separate current-hash summaries for canonical agenda, acta, and linked videos | evidence-centered session detail |
+| `/proyecto/[id]` | bill by UUID and ordered events | procedural timeline |
+| `/video/[id]` | video and its existing current-transcript summary | recording detail |
+| `/buscar` | Spanish full-text document/video search | explicit archive investigation |
 | `/metodologia` | static content | transparency and limitations |
 
-Data-backed routes are dynamically rendered so current Postgres state is visible without rebuilding the application.
+Data-backed pages use incremental static regeneration (60–300 seconds); search is dynamic. Invalid or absent UUIDs return 404. Database failures in detail queries reach the error boundary.
 
 ## Information architecture
 
@@ -40,7 +41,7 @@ Every summary view keeps evidence links visible. The web layer never presents de
 
 ## Database failure behavior
 
-The homepage catches database availability failures and renders an operational banner with empty states instead of crashing the entire shell. Detail routes return not-found when the requested record cannot be loaded.
+The homepage catches database availability failures and renders an operational banner with empty states instead of crashing the entire shell. Detail routes return not-found only when the requested record is invalid or absent; database failures propagate to the error boundary.
 
 This is graceful degradation, not an offline cache. The application does not retain a second copy of Postgres data.
 

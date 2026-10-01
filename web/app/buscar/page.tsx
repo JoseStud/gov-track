@@ -14,8 +14,8 @@ export default async function SearchPage({ searchParams }: { searchParams: Promi
     <main>
       <header className="page-head search-page-head">
         <p className="eyebrow">ARCHIVO COMPLETO</p>
-        <h1>Buscar documentos</h1>
-        <p>Consulte títulos y texto extraído de PDFs. Aquí la búsqueda sí es la tarea principal.</p>
+        <h1>Buscar en el archivo</h1>
+        <p>Consulte títulos, texto de documentos y transcripciones de videos.</p>
         <form action="/buscar" method="get" className="search-form">
           <label htmlFor="q">Proyecto, persona, tema o texto del documento</label>
           <div><input id="q" name="q" defaultValue={q} autoFocus placeholder="Ej. presupuesto de Cartagena" /><button type="submit">Buscar</button></div>

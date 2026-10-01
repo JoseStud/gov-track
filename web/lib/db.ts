@@ -45,6 +45,23 @@ function canonicalDocument(alias: string, idColumn: string): string {
       ${alias}_ref.id)`;
 }
 
+// Both feeds and search use the current bytes/transcript when selecting a summary.
+const activitySQL = `
+ SELECT a.id, a.kind, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
+        a.title, a.published_at, a.doc_type, a.source_url, a.file_url, a.ocr_used,
+        sm.tl_dr, sm.bullets, sm.entities, sm.metadata AS summary_metadata
+ FROM (
+   SELECT id, 'document' AS kind, body_id, title, published_at, created_at, doc_type,
+          source_url, file_url, ocr_used, status, sha256 AS hash, search_vector FROM documents
+   UNION ALL
+   SELECT id, 'video', body_id, title, published_at, created_at, 'video', source_url,
+          NULL::text, false, status, encode(digest(transcript,'sha256'),'hex'), search_vector FROM videos
+ ) a JOIN bodies b ON b.id = a.body_id
+ LEFT JOIN LATERAL (SELECT tl_dr, bullets, entities, metadata FROM summaries
+   WHERE subject_type = a.kind AND subject_id = a.id AND input_sha256 = a.hash
+   ORDER BY created_at DESC LIMIT 1) sm ON true
+`;
+
 export async function getHomeData(): Promise<{
   available: boolean;
   activities: Activity[];
@@ -55,23 +72,8 @@ export async function getHomeData(): Promise<{
 }> {
   try {
     const [activities, agendas, bills, sources, health] = await Promise.all([
-      query<Activity>(`
-        SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
-               d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
-               s.tl_dr, s.bullets, s.entities, s.metadata AS summary_metadata
-        FROM documents d
-        JOIN bodies b ON b.id = d.body_id
-        LEFT JOIN LATERAL (
-          SELECT tl_dr, bullets, entities, metadata
-          FROM summaries
-          WHERE subject_type = 'document' AND subject_id = d.id
-          ORDER BY created_at DESC LIMIT 1
-        ) s ON true
-        -- Excludes 'duplicate' along with the unprocessed states.
-        WHERE d.status IN ('extracted', 'summarized') AND d.doc_type IS DISTINCT FROM 'irrelevant'
-        ORDER BY d.published_at DESC NULLS LAST, d.created_at DESC
-        LIMIT 16
-      `),
+      query<Activity>(`${activitySQL} WHERE a.status IN ('extracted','summarized') AND a.doc_type IS DISTINCT FROM 'irrelevant'
+        ORDER BY a.published_at DESC NULLS LAST, a.created_at DESC LIMIT 16`),
       query<Agenda>(`
         SELECT s.id, s.session_date, s.corporation, s.title,
                b.slug AS body_slug, b.name AS body_name, d.file_url AS source_url
@@ -92,16 +94,17 @@ export async function getHomeData(): Promise<{
         LIMIT 6
       `),
       query<SourceStatus>(`
-        SELECT b.slug, b.short_name,
-               max(c.last_success_at) AS last_success_at,
-               max(c.last_seen_at) AS last_seen_at,
-               max(c.last_error) FILTER (WHERE c.last_error IS NOT NULL) AS last_error,
-               count(d.id) FILTER (WHERE d.created_at >= now() - interval '24 hours'
-                                    AND d.status <> 'duplicate')::int AS new_count
-        FROM bodies b
-        LEFT JOIN source_cursors c ON c.body_id = b.id
-        LEFT JOIN documents d ON d.body_id = b.id
-        GROUP BY b.id
+        WITH cursors AS (
+          SELECT body_id, max(last_success_at) AS last_success_at, max(last_seen_at) AS last_seen_at,
+                 max(last_error) FILTER (WHERE last_error IS NOT NULL) AS last_error
+          FROM source_cursors GROUP BY body_id
+        ), counts AS (
+          SELECT body_id, count(*)::int AS new_count FROM documents
+          WHERE created_at >= now() - interval '24 hours' AND status <> 'duplicate' GROUP BY body_id
+        )
+        SELECT b.slug, b.short_name, c.last_success_at, c.last_seen_at, c.last_error,
+               coalesce(d.new_count,0)::int AS new_count
+        FROM bodies b LEFT JOIN cursors c ON c.body_id = b.id LEFT JOIN counts d ON d.body_id = b.id
         ORDER BY CASE b.slug WHEN 'camara' THEN 1 WHEN 'senado' THEN 2 WHEN 'asamblea-bolivar' THEN 3 ELSE 4 END
       `),
       // Pipeline health. A backlog that grows without bound and a row that has gone
@@ -144,47 +147,55 @@ export async function getHomeData(): Promise<{
 export async function getBody(slug: string): Promise<(Body & { documents: Activity[] }) | null> {
   const bodies = await query<Body>(`SELECT * FROM bodies WHERE slug = $1`, [slug]);
   if (!bodies[0]) return null;
-  const documents = await query<Activity>(`
-    SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
-           d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
-           s.tl_dr, s.bullets, s.entities, s.metadata AS summary_metadata
-    FROM documents d JOIN bodies b ON b.id = d.body_id
-    LEFT JOIN LATERAL (
-      SELECT tl_dr, bullets, entities, metadata FROM summaries
-      WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1
-    ) s ON true
-    WHERE b.slug = $1 AND d.doc_type IS DISTINCT FROM 'irrelevant' AND d.status <> 'duplicate'
-    ORDER BY d.published_at DESC NULLS LAST LIMIT 100
-  `, [slug]);
+  const documents = await query<Activity>(`${activitySQL}
+    WHERE b.slug = $1 AND a.doc_type IS DISTINCT FROM 'irrelevant' AND a.status <> 'duplicate'
+    ORDER BY a.published_at DESC NULLS LAST, a.created_at DESC LIMIT 100`, [slug]);
   return { ...bodies[0], documents };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export async function getSession(id: string) {
-  // A non-UUID path segment cannot name a session. Answer that without a round trip,
-  // rather than letting the `::uuid` cast raise and be mistaken for a missing row.
   if (!UUID.test(id)) return null;
   const rows = await query(`
     SELECT s.*, b.slug AS body_slug, b.name AS body_name,
-           ad.title AS agenda_title, ad.file_url AS agenda_url,
-           md.title AS minutes_title, md.file_url AS minutes_url,
-           v.title AS video_title, v.source_url AS video_url,
-           sm.tl_dr, sm.bullets, sm.entities, sm.metadata AS summary_metadata
+           coalesce(sources.items, '[]'::jsonb) AS source_summaries
     FROM sessions s JOIN bodies b ON b.id = s.body_id
-    ${canonicalDocument("ad", "s.agenda_document_id")}
-    ${canonicalDocument("md", "s.minutes_document_id")}
-    LEFT JOIN videos v ON v.id = s.video_id
     LEFT JOIN LATERAL (
-      SELECT tl_dr, bullets, entities, metadata FROM summaries
-      WHERE subject_type = 'session' AND subject_id = s.id ORDER BY created_at DESC LIMIT 1
-    ) sm ON true
+      SELECT jsonb_agg(jsonb_build_object('id', x.id, 'kind', x.kind, 'title', x.title,
+        'source_url', x.source_url, 'tl_dr', sm.tl_dr, 'bullets', sm.bullets,
+        'summary_metadata', sm.metadata) ORDER BY x.position, x.published_at, x.id) AS items
+      FROM (
+        SELECT ad.id, 'agenda' AS kind, 'document' AS subject_type, ad.title,
+               ad.file_url AS source_url, ad.sha256 AS hash, ad.published_at, 1 AS position
+        FROM sessions ref ${canonicalDocument("ad", "ref.agenda_document_id")}
+        WHERE ref.id = s.id AND ad.id IS NOT NULL
+        UNION ALL
+        SELECT md.id, 'acta', 'document', md.title, md.file_url, md.sha256, md.published_at, 2
+        FROM sessions ref ${canonicalDocument("md", "ref.minutes_document_id")}
+        WHERE ref.id = s.id AND md.id IS NOT NULL
+        UNION ALL
+        SELECT v.id, 'video', 'video', v.title, v.source_url,
+               encode(digest(v.transcript,'sha256'),'hex'), v.published_at, 3
+        FROM videos v WHERE v.session_id = s.id
+      ) x
+      LEFT JOIN LATERAL (SELECT tl_dr, bullets, metadata FROM summaries
+        WHERE subject_type = x.subject_type AND subject_id = x.id AND input_sha256 = x.hash
+        ORDER BY created_at DESC LIMIT 1) sm ON true
+    ) sources ON true
     WHERE s.id = $1::uuid
   `, [id]);
   return rows[0] ?? null;
 }
 
-export async function getBill(numero: string) {
+export async function getVideo(id: string): Promise<Activity | null> {
+  if (!UUID.test(id)) return null;
+  const rows = await query<Activity>(`${activitySQL} WHERE a.kind = 'video' AND a.id = $1::uuid`, [id]);
+  return rows[0] ?? null;
+}
+
+export async function getBill(id: string) {
+  if (!UUID.test(id)) return null;
   const rows = await query(`
     SELECT p.*, b.slug AS body_slug, b.name AS body_name,
       coalesce(jsonb_agg(jsonb_build_object(
@@ -195,28 +206,17 @@ export async function getBill(numero: string) {
     FROM bills p JOIN bodies b ON b.id = p.body_id
     LEFT JOIN bill_events e ON e.bill_id = p.id
     ${canonicalDocument("d", "e.document_id")}
-    WHERE lower(p.numero) = lower($1)
+    WHERE p.id = $1::uuid
     GROUP BY p.id, b.slug, b.name
     LIMIT 1
-  `, [numero]);
+  `, [id]);
   return rows[0] ?? null;
 }
 
 export async function searchDocuments(term: string): Promise<Activity[]> {
   if (!term.trim()) return [];
-  return query<Activity>(`
-    SELECT d.id, b.slug AS body_slug, b.name AS body_name, b.short_name AS body_short_name,
-           d.title, d.published_at, d.doc_type, d.source_url, d.file_url, d.ocr_used,
-           s.tl_dr, s.bullets, s.entities, s.metadata AS summary_metadata
-    FROM documents d JOIN bodies b ON b.id = d.body_id
-    LEFT JOIN LATERAL (
-      SELECT tl_dr, bullets, entities, metadata FROM summaries
-      WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1
-    ) s ON true
-    WHERE d.search_vector @@ websearch_to_tsquery('public.spanish_unaccent', $1)
-      AND d.status <> 'duplicate'
-    ORDER BY ts_rank_cd(d.search_vector, websearch_to_tsquery('public.spanish_unaccent', $1)) DESC,
-             d.published_at DESC NULLS LAST
-    LIMIT 100
-  `, [term]);
+  return query<Activity>(`${activitySQL}
+    WHERE a.search_vector @@ websearch_to_tsquery('public.spanish_unaccent', $1) AND a.status <> 'duplicate'
+    ORDER BY ts_rank_cd(a.search_vector, websearch_to_tsquery('public.spanish_unaccent', $1)) DESC,
+             a.published_at DESC NULLS LAST LIMIT 100`, [term]);
 }

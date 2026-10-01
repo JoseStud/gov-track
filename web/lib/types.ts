@@ -9,6 +9,7 @@ export type Body = {
 };
 
 export type Activity = {
+  kind: "document" | "video";
   id: string;
   body_slug: string;
   body_name: string;
@@ -17,7 +18,7 @@ export type Activity = {
   published_at: string | null;
   doc_type: string | null;
   source_url: string;
-  file_url: string;
+  file_url: string | null;
   ocr_used: boolean;
   tl_dr: string | null;
   bullets: unknown;

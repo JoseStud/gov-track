@@ -12,11 +12,9 @@ export async function generateStaticParams() {
 
 type BillEvent = { id: string; event_date: string; stage: string; description?: string; document_title?: string; document_url?: string };
 
-export default async function BillPage({ params }: { params: Promise<{ numero: string }> }) {
-  // Next already decodes params. Decoding again threw URIError on any numero with a
-  // literal '%', which the old catch turned into a 404 and would now be a 500.
-  const { numero } = await params;
-  const bill = await getBill(numero);
+export default async function BillPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = await params;
+  const bill = await getBill(id);
   if (!bill) notFound();
   const events = (Array.isArray(bill.events) ? bill.events : []) as BillEvent[];
   return (

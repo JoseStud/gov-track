@@ -68,6 +68,7 @@ export function providerLabel(value: string | null): string {
 
 export function labelDocType(value: string | null): string {
   const labels: Record<string, string> = {
+    video: "Video",
     agenda: "Orden del día",
     acta: "Acta",
     bill: "Proyecto",
