@@ -30,7 +30,7 @@ check('save: one fixed lock key (no per-hash keys to deadlock on)',
 check('save: duplicate check is a later statement than the lock',
       stmts.findIndex(s => /WITH duplicate AS/.test(s)) > 0);
 check("save: duplicates get status 'duplicate'", /THEN 'duplicate'::document_status/.test(save));
-check("save: nothing is marked 'summarized' here", !/'summarized'/.test(statements(save).join(';')));
+check("save: summarized requires an existing matching model/hash summary", /input_sha256 = \$2 AND model = \$10/.test(save));
 check('save: duplicate_of is still recorded', /'\{duplicate_of\}'/.test(save));
 
 // Every claim names the statuses it takes. A duplicate must match none of them.

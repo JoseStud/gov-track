@@ -54,7 +54,7 @@ const CASES = [
 for (const [published_at, want] of CASES) {
   const out = derive({ published_at });
   check(`event_date for ${published_at}`, out.bills[0]?.event_date === want, out.bills[0]?.event_date);
-  check(`session_date fallback for ${published_at}`, out.session_date === want, out.session_date);
+  check(`upload timestamp does not identify session ${published_at}`, out.session_date === null, out.session_date);
 }
 {
   const out = derive({ published_at: null });
@@ -63,7 +63,7 @@ for (const [published_at, want] of CASES) {
 }
 {
   // A date in the title still wins over published_at.
-  const out = derive({ title: 'Orden del día martes 15 de septiembre de 2026', published_at: '2026-09-17T01:00:00.000Z' });
+  const out = derive({ title: 'Orden del día plenaria martes 15 de septiembre de 2026', published_at: '2026-09-17T01:00:00.000Z' });
   check('title date takes precedence', out.session_date === '2026-09-15', out.session_date);
 }
 

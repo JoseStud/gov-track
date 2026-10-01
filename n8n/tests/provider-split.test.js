@@ -42,7 +42,8 @@ const req = (name, env) => {
 const key = (name, env) => {
   const repl = nodes[name].parameters.options.queryReplacement;
   const values = evalExpr(repl, env);
-  return values[values.length - 1];
+  const index = name.endsWith('Guardar extracción') ? 7 : name.endsWith('Registrar fallo') ? 3 : 0;
+  return values[index];
 };
 
 const LOCAL = 'http://host.docker.internal:5001/v1';

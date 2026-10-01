@@ -344,7 +344,7 @@ console.log('\nEmpty claim guard (CW-44)');
   const into = name => Object.entries(conns).flatMap(([from, v]) => v.main.flatMap((out, o) => out.filter(c => c.node === name).map(() => `${from}#${o}`)));
   check('Obtener transcripción is fed only by the guard', into('Obtener transcripción').join() === '¿Video reclamado?#0', into('Obtener transcripción').join());
   check('failure handler still fed by both fallible steps',
-        into('Registrar fallo').sort().join() === ['Guardar transcripción#1', 'Obtener transcripción#1'].join());
+        into('Registrar fallo').sort().join() === ['Guardar transcripción#1', 'Identificar sesión de video#1', 'Obtener transcripción#1',].join());
 
   // Every node is reachable from the trigger, and nothing dangles.
   const seen = new Set(['Cada hora · videos']);
