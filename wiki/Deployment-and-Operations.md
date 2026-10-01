@@ -26,7 +26,7 @@ If n8n runs in another Docker network, attach both deployments to a private shar
 
 | Variable group | Consumed by | Examples |
 |---|---|---|
-| Database | Postgres, web, n8n credentials | `POSTGRES_*`, `DATABASE_URL` |
+| Database | Postgres, web, n8n credentials | `POSTGRES_*`, `DATABASE_URL`, `WEB_DB_PASSWORD`. `POSTGRES_PASSWORD` and `WEB_DB_PASSWORD` are required, with no defaults. `POSTGRES_PASSWORD` only takes effect on a new volume; on an existing one, `ALTER ROLE` first |
 | Extractor | sidecar and n8n | `EXTRACTOR_URL`, `EXTRACTOR_API_KEY` |
 | Download policy | extractor | `ALLOWED_DOWNLOAD_HOSTS`, `MAX_DOWNLOAD_MB`, `APP_USER_AGENT` |
 | Processing | extractor and n8n | `OCR_TEXT_THRESHOLD`, `WHISPER_MODEL`, `WHISPER_TIMEOUT_SECONDS` |

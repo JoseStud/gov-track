@@ -6,8 +6,8 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 18 critical · 7 structural · 6 security · 19 minor (50 total).
-**Status, 2026-10-01:** 44 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+**Summary of counts:** 18 critical · 7 structural · 6 security · 20 minor (51 total).
+**Status, 2026-10-01:** 45 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
 3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
 rolled out — see the last section.
 
@@ -91,6 +91,7 @@ severity *downward*.
   - [CW-42 — The pipeline was welded to one vendor's API shape](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape) ▸
   - [CW-44 — An empty claim still produces an error item](#cw-44--an-empty-claim-still-produces-an-error-item) ▸
   - [CW-50 — `force_ocr` cannot re-OCR pages that already have text](#cw-50--force_ocr-cannot-re-ocr-pages-that-already-have-text) ▸
+  - [CW-51 — Smaller inconsistencies: listings, the digest, default passwords, pytest](#cw-51--smaller-inconsistencies-listings-the-digest-default-passwords-pytest)
 - [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
 - [Appendix B — What is working well](#appendix-b--what-is-working-well)
 - [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
@@ -2177,6 +2178,51 @@ is where a broken font encoding lives.
   invisible garbled text layer laid over it.
 - **`--skip-text`:** returns the garbled layer, exactly as before.
 - **`--force-ocr`:** returns the text in the image.
+
+### CW-51 — Smaller inconsistencies: listings, the digest, default passwords, pytest
+
+**Severity:** minor · **Area:** `web/lib/db.ts`, `wf-digest`, `docker-compose.yml`, `scripts/migrate.sh`, extractor image · **FIXED**
+
+Five separate problems, fixed together.
+
+1. **Listings disagreed.** The home feed showed rows with text that were not
+   `irrelevant`. Search showed `irrelevant` rows, and body pages listed rows still `new`
+   or already `failed`. **Fix:** all three now use one `listed` clause.
+2. **The digest used stale summaries.** It took a document's latest summary without
+   checking that it matched the current file. **Fix:** it now matches
+   `input_sha256 = sha256`, as the site does.
+3. **The digest left out videos and counted duplicates.** **Fix:** videos are included,
+   with summaries matched to the current transcript, and duplicates are excluded.
+4. **The digest lost the day if the LLM was paused at 06:00.** The pause check sat in
+   the collector and the trigger fired once, so a paused or failed run meant no digest
+   at all. **Fix:**
+   - the trigger runs hourly from 06:00 to 23:00;
+   - the collector returns only bodies without today's digest;
+   - the window is fixed to the 24 hours ending at 06:00 Bogotá, so a retry summarises
+     exactly what the 06:00 run would have;
+   - nothing runs before 06:00.
+   The collector is still a SELECT by n8n's own rule (`WITH ... SELECT`), so an empty
+   result still produces no items.
+5. **Compose fell back to published passwords.** It used `congreso` and `congreso_web`
+   when they were unset, while `EXTRACTOR_API_KEY` was already required. `migrate.sh` also
+   defaulted `WEB_DB_PASSWORD`, and 012 re-syncs the role's password on every replay. A
+   missing variable therefore quietly reset `congreso_web` to the published value. The
+   local stack (`/home/anxiarch/gov-track`) was running on the default owner password.
+   **Fix:** both passwords are required (`:?`) in Compose, and `migrate.sh` refuses to run
+   without `WEB_DB_PASSWORD`. Postgres applies `POSTGRES_PASSWORD` only when it creates a
+   volume, so changing it on an existing volume means `ALTER ROLE` first.
+6. **pytest shipped in the runtime image.** **Fix:** it moved to `requirements-dev.txt`,
+   installed only in the Dockerfile's `test` stage. `import pytest` fails in the
+   runtime image.
+
+Verified by `scripts/test-database.js`:
+- **Listings:** search and body pages, through the real web data layer.
+- **Digest collector, with `now()` pinned:** the window edges, current versus stale
+  summaries, videos, duplicates, an existing digest, the pause and its retry, and nothing
+  before 06:00.
+
+**Not changed.** `.env.example` still holds placeholder passwords (`change-me`), and
+Compose can only require a value, not reject a weak one.
 
 ---
 

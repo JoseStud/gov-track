@@ -76,8 +76,10 @@ claim-based workflow now routes its claim through an IF on a real identifier. Th
 checks the wiring rather than the node's existence: every claim feeds the guard, the
 guard's true branch is the only way into the first work node, its false branch is empty,
 and the condition rejects the placeholder but passes a claimed row. It also pins down why
-`wf-digest` needs no guard -- its collector is a plain `SELECT`, which n8n does answer with
-zero items.
+`wf-digest` needs no guard: its collector is a `SELECT` by n8n 2.38.7's own rule (the first
+command keyword outside parentheses, so `WITH ... SELECT` counts), and n8n does answer that
+with zero items. The rule is ported into the test, together with a check that it still reads
+a claim as an `UPDATE`.
 
 **`summary-coverage.test.js`** covers CW-03. It runs the real `Crear fragmentos`,
 `Validar resumen parcial`, `Agrupar fragmentos` and `Preparar guardado` code, simulates the

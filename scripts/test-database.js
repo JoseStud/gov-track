@@ -205,6 +205,45 @@ let client, server, tmp, webProcess;
   await run('DELETE FROM provider_state');await run('DELETE FROM videos WHERE id=$1',[v.id]);
   console.log('video failure routing: extractor saturation refunded without the YouTube breaker');
  }
+ // CW-51: the digest collector, with now() pinned so the result does not depend on when
+ // this runs. The window is the 24 hours ending at 06:00 Bogotá on the digest date.
+ {
+  const concejo=(await run("SELECT id FROM bodies WHERE slug='concejo-cartagena'")).rows[0].id;
+  const collect=at=>run(node('wf-digest','Recopilar actividad diaria').query.replace(/now\(\)/g,`'${at}'::timestamptz`));
+  const digestDoc=async(source,published,fields={})=>{
+   const d=await insert(source,concejo);
+   await run("UPDATE documents SET published_at=$2::timestamptz,title=$3,status=$4::document_status,sha256=$5,doc_type=$6 WHERE id=$1",
+    [d.id,published,source,fields.status||'summarized',fields.sha256??`sha-${source}`,fields.doc_type||'acta']);
+   return d;
+  };
+  const current=await digestDoc('current','2026-09-30 18:00-05');
+  await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('document',$1,'sha-current','test-model','Resumen vigente')",[current.id]);
+  const revised=await digestDoc('revised','2026-09-30 07:00-05',{status:'extracted'});
+  await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('document',$1,'sha-of-old-bytes','test-model','Resumen de otro archivo')",[revised.id]);
+  await digestDoc('irrelevant','2026-09-30 12:00-05',{doc_type:'irrelevant'});
+  await digestDoc('duplicate','2026-09-30 12:00-05',{status:'duplicate',sha256:null});
+  await digestDoc('before-window','2026-09-30 05:59-05');
+  await digestDoc('after-window','2026-10-01 06:00-05');
+  const clip=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,transcript,status,published_at) VALUES($1,'youtube','digest-video','Sesion del concejo','https://youtube.com/watch?v=d','transcripcion','summarized','2026-09-30 20:00-05') RETURNING id,transcript_sha256",[concejo])).rows[0];
+  await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('video',$1,$2,'test-model','Resumen del video')",[clip.id,clip.transcript_sha256]);
+  await run('DELETE FROM provider_state');
+  const row=async at=>(await collect(at)).rows.find(r=>r.body_id===concejo);
+  const r=await row('2026-10-01 09:00-05');
+  assert.equal(String(r.digest_date.toISOString?r.digest_date.toISOString().slice(0,10):r.digest_date),'2026-10-01');
+  assert.deepEqual(r.items.map(i=>[i.title,i.type,i.summary]),[
+   ['Sesion del concejo','video','Resumen del video'],['current','acta','Resumen vigente'],['revised','acta',null]]);
+  assert.equal(await row('2026-10-01 05:30-05'),undefined,'nothing before 06:00');
+  await run("INSERT INTO digests(body_id,digest_date,title,tl_dr,items) VALUES($1,'2026-10-01','t','r','[]')",[concejo]);
+  assert.equal(await row('2026-10-01 10:00-05'),undefined,'a body with today\'s digest is not redone');
+  await run("DELETE FROM digests WHERE body_id=$1",[concejo]);
+  await run("INSERT INTO provider_state(provider,consecutive_failures,cooldown_until) VALUES('llm',1,now()+interval '1 hour')");
+  assert.equal(await row('2026-10-01 10:00-05'),undefined,'paused: left for the next hour');
+  await run('DELETE FROM provider_state');
+  assert.equal((await row('2026-10-01 11:00-05')).items.length,3,'retried once the pause lifts');
+  await run("DELETE FROM summaries WHERE subject_id IN (SELECT id FROM documents WHERE body_id=$1) OR subject_id=$2",[concejo,clip.id]);
+  await run('DELETE FROM videos WHERE id=$1',[clip.id]);await run('DELETE FROM documents WHERE body_id=$1',[concejo]);
+  console.log('digest: fixed window, current-file summaries, videos, retried hourly until written');
+ }
  const vids=(await run('SELECT id,session_id FROM videos')).rows;
  assert.equal(vids.find(v=>v.id===v1.id).session_id,vids.find(v=>v.id===v2.id).session_id);
  assert.equal(vids.find(v=>v.id===ambiguous.id).session_id,null);
@@ -241,6 +280,21 @@ let client, server, tmp, webProcess;
   const expected=(await run("SELECT count(*)::int n FROM documents WHERE body_id=$1 AND status <> 'duplicate' AND created_at >= now()-interval '24 hours'",[body])).rows[0].n;
   const home=await db.getHomeData();assert.equal(home.available,true);assert.equal(home.sources.find(x=>x.slug==='camara').new_count,expected);
   assert(home.activities.some(x=>x.kind==='video'));assert.equal(home.sources.find(x=>x.slug==='concejo-cartagena').new_count,0);
+ }
+ // One listing rule for home, body pages and search: text, and not irrelevant.
+ {
+  const listedRow=async(source,status,docType)=>{
+   const d=await insert(source);
+   await run("UPDATE documents SET title='Zanahoria '||$2,raw_text='zanahoria',status=$3::document_status,doc_type=$4,sha256=$2 WHERE id=$1",[d.id,source,status,docType]);
+   return d;
+  };
+  const shown=await listedRow('listed-ok','extracted','acta');
+  for(const [src,status,type] of [['listed-irrelevant','summarized','irrelevant'],['listed-new','new',null],['listed-failed','failed','acta']]) await listedRow(src,status,type);
+  const found=(await db.searchDocuments('zanahoria')).map(x=>x.id);
+  assert.deepEqual(found,[shown.id],'search shows only listed rows');
+  const onBody=(await db.getBody('camara')).documents.filter(x=>/^Zanahoria/.test(x.title)).map(x=>x.id);
+  assert.deepEqual(onBody,[shown.id],'body page shows only listed rows');
+  await run("DELETE FROM documents WHERE source_id LIKE 'listed-%'");
  }
  // Exercise real HTTP routes from the production build against isolated data.
  if(fs.existsSync(path.join(root,'web/.next/BUILD_ID'))) {

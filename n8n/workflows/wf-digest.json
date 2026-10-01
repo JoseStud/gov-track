@@ -3,11 +3,11 @@
   "nodes": [
     {
       "id": "digest-trigger",
-      "name": "Diario 06:00",
+      "name": "Cada hora desde las 06:00",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [-600, 0],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 6 * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "0 6-23 * * *" }] } }
     },
     {
       "id": "digest-items",
@@ -17,7 +17,7 @@
       "position": [-360, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- CW-20: the digest date is today in Bogotá. CURRENT_DATE is today in the session time zone\n-- (UTC here), which has already rolled over from 19:00 Bogotá onwards.\nSELECT b.id AS body_id, b.name AS body_name, (now() AT TIME ZONE 'America/Bogota')::date AS digest_date,\n  coalesce(jsonb_agg(jsonb_build_object('title', d.title, 'type', d.doc_type, 'published_at', d.published_at, 'summary', s.tl_dr, 'url', d.file_url) ORDER BY d.published_at DESC) FILTER (WHERE d.id IS NOT NULL), '[]'::jsonb) AS items\nFROM bodies b\nLEFT JOIN documents d ON d.body_id = b.id AND d.published_at >= now() - interval '24 hours' AND d.doc_type IS DISTINCT FROM 'irrelevant'\nLEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id ORDER BY created_at DESC LIMIT 1) s ON true\nGROUP BY b.id, b.name HAVING count(d.id) > 0 AND NOT provider_cooling_down('llm');",
+        "query": "-- CW-20: the digest date is today in Bogotá. CURRENT_DATE is today in the session time zone\n-- (UTC here), which has already rolled over from 19:00 Bogotá onwards.\n-- CW-51: the trigger fires hourly from 06:00 and this returns only bodies without today's\n-- digest. A run that found the LLM paused, or failed, used to lose the day; the next hour\n-- now retries it. The window is fixed -- the 24 hours ending at 06:00 Bogotá today -- so a\n-- retry summarises exactly what the 06:00 run would have, and nothing runs before 06:00.\n-- Summaries must match the current bytes or transcript, as on the site: the latest summary\n-- of a since-revised file is not a summary of it. Videos are part of the day's activity.\nWITH bounds AS (\n  SELECT (now() AT TIME ZONE 'America/Bogota')::date AS digest_date,\n         ((now() AT TIME ZONE 'America/Bogota')::date + time '06:00') AT TIME ZONE 'America/Bogota' AS window_end\n), activity AS (\n  SELECT d.body_id, d.title, d.doc_type AS type, d.published_at, s.tl_dr AS summary, d.file_url AS url\n  FROM documents d CROSS JOIN bounds w\n  LEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'document' AND subject_id = d.id AND input_sha256 = d.sha256 ORDER BY created_at DESC LIMIT 1) s ON true\n  WHERE d.published_at >= w.window_end - interval '24 hours' AND d.published_at < w.window_end\n    AND d.doc_type IS DISTINCT FROM 'irrelevant' AND d.status <> 'duplicate'\n  UNION ALL\n  SELECT v.body_id, v.title, 'video', v.published_at, s.tl_dr, v.source_url\n  FROM videos v CROSS JOIN bounds w\n  LEFT JOIN LATERAL (SELECT tl_dr FROM summaries WHERE subject_type = 'video' AND subject_id = v.id AND input_sha256 = v.transcript_sha256 ORDER BY created_at DESC LIMIT 1) s ON true\n  WHERE v.published_at >= w.window_end - interval '24 hours' AND v.published_at < w.window_end\n)\nSELECT b.id AS body_id, b.name AS body_name, (now() AT TIME ZONE 'America/Bogota')::date AS digest_date,\n  jsonb_agg(jsonb_build_object('title', a.title, 'type', a.type, 'published_at', a.published_at, 'summary', a.summary, 'url', a.url) ORDER BY a.published_at DESC) AS items\nFROM bodies b CROSS JOIN bounds w\nJOIN activity a ON a.body_id = b.id\nWHERE now() >= w.window_end\n  AND NOT provider_cooling_down('llm')\n  AND NOT EXISTS (SELECT 1 FROM digests g WHERE g.body_id = b.id AND g.digest_date = w.digest_date)\nGROUP BY b.id, b.name;",
         "options": {}
       }
     },
@@ -88,7 +88,7 @@
     }
   ],
   "connections": {
-    "Diario 06:00": { "main": [[{ "node": "Recopilar actividad diaria", "type": "main", "index": 0 }]] },
+    "Cada hora desde las 06:00": { "main": [[{ "node": "Recopilar actividad diaria", "type": "main", "index": 0 }]] },
     "Recopilar actividad diaria": { "main": [[{ "node": "Redactar digest", "type": "main", "index": 0 }]] },
     "Redactar digest": { "main": [[{"node": "Validar digest", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Validar digest": { "main": [[{"node": "Guardar digest", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },

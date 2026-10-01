@@ -89,11 +89,24 @@ for (const file of ['wf-extract.json', 'wf-summarize.json', 'wf-bills.json', 'wf
 // wf-digest has no claim: its collector is a plain SELECT, which n8n answers with zero
 // items when there is nothing to digest. It needs no guard only while that stays true.
 {
+  // n8n 2.38.7's own rule (isSelectQuery in nodes/Postgres/v2/helpers/utils.js): a
+  // statement's command is its first SELECT/INSERT/UPDATE/DELETE/MERGE keyword outside
+  // parentheses, so `WITH x AS (...) SELECT` is a SELECT and `WITH ... UPDATE` is not.
+  const topLevel = statement => {
+    let depth = 0;
+    for (const token of statement.match(/\(|\)|[A-Za-z_][A-Za-z0-9_]*/g) || []) {
+      if (token === '(') depth++;
+      else if (token === ')') depth = Math.max(0, depth - 1);
+      else if (depth === 0 && /^(SELECT|INSERT|UPDATE|DELETE|MERGE)$/i.test(token)) return token.toUpperCase();
+    }
+    return null;
+  };
+  check('the rule reads a claim as an UPDATE', topLevel("WITH c AS (SELECT id FROM t) UPDATE t SET x = 1") === 'UPDATE');
   const wf = load('wf-digest.json');
   const q = nodeIn(wf, 'Recopilar actividad diaria').parameters.query
-    .replace(/--[^\n]*/g, '').split(';').map(s => s.trim()).filter(Boolean);
+    .replace(/--[^\n]*/g, '').replace(/'(?:[^']|'')*'/g, "''").split(';').map(s => s.trim()).filter(Boolean);
   check('wf-digest: collector is SELECT-only (empty result -> no items)',
-        q.every(s => /^SELECT\b/i.test(s)), q.map(s => s.slice(0, 20)).join(' | '));
+        q.every(s => topLevel(s) === 'SELECT'), q.map(s => `${topLevel(s)}: ${s.slice(0, 20)}`).join(' | '));
 }
 
 console.log(fails ? `\n${fails} FAILURES` : '\nall claim-guard checks passed');

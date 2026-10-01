@@ -30,9 +30,14 @@ CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8099"]
 
 # `make test` builds this stage explicitly. The suite ships in its own layer on top of
 # the runtime image, so the tests exercise exactly what deploys; the final stage below
-# is what Compose builds by default, and it never contains them.
+# is what Compose builds by default, and it never contains them -- nor pytest, which is
+# installed here from requirements-dev.txt rather than with the runtime dependencies.
 FROM runtime AS test
 ENV PYTHONPATH=/app
+USER root
+COPY requirements-dev.txt .
+RUN pip install -r requirements-dev.txt
+USER extractor
 COPY --chown=extractor:extractor tests ./tests
 CMD ["pytest", "-p", "no:cacheprovider", "tests"]
 
