@@ -65,12 +65,12 @@ def test_forced_whisper_never_attempts_captions(monkeypatch) -> None:
     monkeypatch.setenv("ALLOWED_DOWNLOAD_HOSTS", "youtube.com")
     calls = []
 
-    async def fake_run(*args, timeout=900):
+    async def fake_run(*args, timeout=900, watch=None, max_bytes=None):
         assert "--skip-download" not in args
         assert "--write-subs" not in args
         calls.append(args)
         directory = Path(args[args.index("--output") + 1]).parent
-        (directory / "media.wav").write_bytes(b"mock audio")
+        (directory / "media.webm").write_bytes(b"mock audio")
         return "", ""
 
     async def fake_transcribe(path, language):

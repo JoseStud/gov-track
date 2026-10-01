@@ -63,6 +63,9 @@ variants: `SEÑAL`/`SENAL`/decomposed `Ñ`, accented and unaccented `SESIÓN`/`C
 English dubs, and programmes versus sessions that merely contain a programme word. When a
 channel's titles change shape, add the new ones to the fixture with the outcome they
 *should* get and let the test say whether the filter agrees.
+For CW-49 it checks `Registrar fallo`: an extractor 429 is saturation and hands the attempt
+back without opening the YouTube breaker, while yt-dlp's own throttling text, relayed as 422,
+still opens it. It also checks that `Obtener transcripción` has no `retryOnFail`.
 Finally it covers CW-44 for this workflow: `¿Video reclamado?` passes a claimed row and
 stops the `{"success": true}` placeholder a zero-row claim emits, it is the only way into
 `Obtener transcripción`, and every node is reachable from the trigger.

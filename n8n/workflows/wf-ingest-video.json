@@ -93,9 +93,6 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [960, 0],
-      "retryOnFail": true,
-      "maxTries": 2,
-      "waitBetweenTries": 5000,
       "parameters": {
         "method": "POST",
         "url": "={{ $env.EXTRACTOR_URL + '/transcript' }}",
@@ -144,9 +141,9 @@
       "position": [1190, 300],
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- A YouTube rate limit is about the IP, not the video: hand back the attempt and open\n-- the breaker so the claim above stops issuing work until it expires.\nUPDATE videos SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE id = $1::uuid AND locked_by = $4;\n\nSELECT provider_rate_limited('youtube', left($2, 2000)) WHERE $3::boolean;",
+        "query": "-- A YouTube rate limit is about the IP, not the video: hand back the attempt and open\n-- the breaker so the claim above stops issuing work until it expires.\n-- The extractor answering 429 means its own job slots are full (CW-49). That is not\n-- YouTube, so it must not open the YouTube breaker; the attempt is handed back and the\n-- next hourly run picks the video up again. YouTube throttling never arrives as a bare\n-- 429 here: it comes back as the extractor's 422 carrying yt-dlp's own message.\nUPDATE videos SET\n  attempts = CASE WHEN $3::boolean OR $5::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT ($3::boolean OR $5::boolean) AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE id = $1::uuid AND locked_by = $4;\n\nSELECT provider_rate_limited('youtube', left($2, 2000)) WHERE $3::boolean;",
         "options": {
-          "queryReplacement": "={{ [(() => { try { return $('Reclamar videos pendientes').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? ''); const blob = JSON.stringify(e).toLowerCase(); return code === '429' || /http error 429|too many requests|sign in to confirm|not a bot|rate.?limit/.test(blob); })(), 'wf-ingest-video:' + $execution.id] }}"
+          "queryReplacement": "={{ [(() => { try { return $('Reclamar videos pendientes').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { if ($prevNode.name !== 'Obtener transcripción') return false; const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? ''); const blob = JSON.stringify(e).toLowerCase(); return code !== '429' && /http error 429|too many requests|sign in to confirm|not a bot|rate.?limit/.test(blob); })(), 'wf-ingest-video:' + $execution.id, (() => { if ($prevNode.name !== 'Obtener transcripción') return false; const e = $json.error || {}; return String(e.httpCode ?? e.status ?? '') === '429'; })()] }}"
         }
       }
     },

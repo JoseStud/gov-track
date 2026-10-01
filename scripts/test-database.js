@@ -188,6 +188,23 @@ let client, server, tmp, webProcess;
   assert.equal(await sessions(),1);
   await run('DELETE FROM videos WHERE id=$1',[v.id]);await run("DELETE FROM sessions WHERE session_date='2026-09-30'");
  }
+ // CW-49: an extractor 429 hands the attempt back without opening the YouTube breaker;
+ // YouTube's own throttling, relayed by the extractor as 422, still opens it.
+ {
+  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url) VALUES($1,'youtube','saturated','Plenaria','https://youtube.com/watch?v=mock') RETURNING *",[body])).rows[0];
+  const claimVideo=()=>run("UPDATE videos SET locked_by='wf-ingest-video:regression',locked_at=now(),attempts=2,status='new' WHERE id=$1",[v.id]);
+  const failVideo=(code,message)=>workflow('wf-ingest-video','Registrar fallo',{error:{httpCode:code,message}},{'Reclamar videos pendientes':v},env,'Obtener transcripción');
+  const state=async()=>(await run("SELECT attempts,status::text,locked_by,provider_cooling_down('youtube') AS paused FROM videos WHERE id=$1",[v.id])).rows[0];
+  await run('DELETE FROM provider_state');
+  await claimVideo();await failVideo('429','Extractor is saturated (2/2 transcription jobs)');
+  assert.deepEqual(await state(),{attempts:1,status:'new',locked_by:null,paused:false});
+  await claimVideo();await failVideo('413','Audio is live or longer than 6000 s');
+  assert.deepEqual(await state(),{attempts:2,status:'new',locked_by:null,paused:false});
+  await claimVideo();await failVideo('422','yt-dlp failed: ERROR: HTTP Error 429: Too Many Requests');
+  assert.deepEqual(await state(),{attempts:1,status:'new',locked_by:null,paused:true});
+  await run('DELETE FROM provider_state');await run('DELETE FROM videos WHERE id=$1',[v.id]);
+  console.log('video failure routing: extractor saturation refunded without the YouTube breaker');
+ }
  const vids=(await run('SELECT id,session_id FROM videos')).rows;
  assert.equal(vids.find(v=>v.id===v1.id).session_id,vids.find(v=>v.id===v2.id).session_id);
  assert.equal(vids.find(v=>v.id===ambiguous.id).session_id,null);

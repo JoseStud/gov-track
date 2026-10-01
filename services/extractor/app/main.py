@@ -7,6 +7,7 @@ import html
 import ipaddress
 import os
 import re
+import signal
 import sys
 import tempfile
 from contextlib import asynccontextmanager
@@ -225,25 +226,78 @@ def _extract_pdf(path: Path) -> tuple[str, int]:
     return text, len(reader.pages)
 
 
-async def _run(*args: str, timeout: int = 900) -> tuple[str, str]:
+def _tree_bytes(directory: Path) -> int:
+    total = 0
+    for path in directory.rglob("*"):
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except FileNotFoundError:
+            pass  # renamed or removed between listing and stat; the next poll sees it
+    return total
+
+
+def _kill_group(process: asyncio.subprocess.Process) -> None:
+    # The child leads its own process group (start_new_session), so this also reaches
+    # what it spawned: ffmpeg under yt-dlp, tesseract workers under ocrmypdf. Killing only
+    # the leader left those running, orphaned, after a timeout or a disconnect.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+async def _run(
+    *args: str,
+    timeout: int = 900,
+    watch: Path | None = None,
+    max_bytes: int | None = None,
+) -> tuple[str, str]:
+    """Run a child process to completion, or kill its whole process group.
+
+    With `watch` and `max_bytes`, everything the child writes under `watch` is capped:
+    the directory is polled and the group killed (413) once it grows past the limit.
+    That bound holds whatever the child reports about sizes in advance.
+    """
     process = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
+    exceeded = False
+
+    async def police() -> None:
+        nonlocal exceeded
+        while process.returncode is None:
+            if _tree_bytes(watch) > max_bytes:
+                exceeded = True
+                _kill_group(process)
+                return
+            await asyncio.sleep(0.5)
+
+    watcher = asyncio.ensure_future(police()) if watch is not None and max_bytes is not None else None
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except TimeoutError:
-        process.kill()
+        _kill_group(process)
         await process.communicate()
         raise HTTPException(status_code=504, detail=f"Timed out running {args[0]}")
     except asyncio.CancelledError:
         # The client disconnected. Without this the child outlives the request and keeps
         # burning CPU unattended -- the same orphan that `asyncio.to_thread` produced,
         # reached through a different door.
-        process.kill()
+        _kill_group(process)
         await process.communicate()
         raise
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+    if exceeded:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{args[0]} wrote more than {max_bytes // (1024 * 1024)} MB; stopped",
+        )
     if process.returncode != 0:
         message = stderr.decode("utf-8", errors="replace")[-2000:]
         raise HTTPException(status_code=422, detail=f"{args[0]} failed: {message}")
@@ -300,6 +354,25 @@ def _caption_preference(files: list[Path], language: str) -> list[Path]:
         return rank.get(track, 2 if regional else 3), path.name
 
     return sorted(files, key=key)
+
+
+def _max_whisper_audio_seconds() -> int:
+    explicit = os.getenv("MAX_WHISPER_AUDIO_SECONDS")
+    if explicit:
+        return int(explicit)
+    # Measured at 0.23x realtime (open-issues.md, Appendix C), rounded up to 0.25 so the
+    # cap errs towards refusing work that would only just have finished.
+    return int(int(os.getenv("WHISPER_TIMEOUT_SECONDS", "1500")) / 0.25)
+
+
+_PARTIAL_SUFFIXES = (".part", ".ytdl", ".vtt", ".temp")
+
+
+def _downloaded_media(directory: Path) -> list[Path]:
+    return sorted(
+        path for path in directory.glob("media.*")
+        if path.is_file() and not path.name.endswith(_PARTIAL_SUFFIXES)
+    )
 
 
 async def _transcribe_audio(path: Path, language: str) -> str:
@@ -406,22 +479,45 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
                 if text.strip():
                     return TranscriptResponse(text=text, source="captions", language=payload.language)
 
-        await _run(
-            *common,
-            "--format",
-            "bestaudio/best",
-            "--extract-audio",
-            "--audio-format",
-            "wav",
-            "--output",
-            output_template,
-            url,
-            timeout=900,
-        )
-        audio_files = sorted(directory.glob("*.wav"))
-        if not audio_files:
-            raise HTTPException(status_code=422, detail="yt-dlp produced no audio")
+        # The Whisper path is bounded before anything is downloaded (CW-49). It used to
+        # fetch and expand to WAV for up to 15 minutes outside the job limit, uncancelled
+        # on disconnect and outside MAX_DOWNLOAD_MB: a multi-hour session became several
+        # GB of PCM, only for Whisper to time out on it.
+        #  - the slot is taken first, so downloads count against the job limit too;
+        #  - audio Whisper cannot finish in WHISPER_TIMEOUT_SECONDS is refused by yt-dlp's
+        #    own match filter, in the same request: no extra call to YouTube. A live
+        #    stream has no duration and is refused the same way;
+        #  - the temp directory is capped at MAX_AUDIO_MB while yt-dlp writes;
+        #  - no WAV: faster-whisper decodes the downloaded audio (opus, m4a) itself.
+        max_seconds = _max_whisper_audio_seconds()
+        max_bytes = int(os.getenv("MAX_AUDIO_MB", "200")) * 1024 * 1024
         async with _job_slot("transcription"):
+            stdout, stderr = await _guarded(request, _run(
+                *common,
+                "--format",
+                "bestaudio/best",
+                "--match-filter",
+                f"duration <= {max_seconds}",
+                "--max-filesize",
+                str(max_bytes),
+                "--output",
+                output_template,
+                url,
+                timeout=900,
+                watch=directory,
+                max_bytes=max_bytes,
+            ))
+            if "does not pass filter" in stdout + stderr:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Audio is live or longer than {max_seconds} s, more than Whisper can finish in its time budget",
+                )
+            # yt-dlp exits 0 after refusing an oversized file it was told about up front.
+            if "larger than max-filesize" in stdout + stderr:
+                raise HTTPException(status_code=413, detail=f"Audio is larger than {max_bytes // (1024 * 1024)} MB")
+            audio_files = _downloaded_media(directory)
+            if not audio_files:
+                raise HTTPException(status_code=422, detail="yt-dlp produced no audio")
             text = await _guarded(request, _transcribe_audio(audio_files[0], payload.language))
         if not text.strip():
             raise HTTPException(status_code=422, detail="Whisper produced no transcript")

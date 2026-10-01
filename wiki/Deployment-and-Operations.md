@@ -29,7 +29,8 @@ If n8n runs in another Docker network, attach both deployments to a private shar
 | Database | Postgres, web, n8n credentials | `POSTGRES_*`, `DATABASE_URL` |
 | Extractor | sidecar and n8n | `EXTRACTOR_URL`, `EXTRACTOR_API_KEY` |
 | Download policy | extractor | `ALLOWED_DOWNLOAD_HOSTS`, `MAX_DOWNLOAD_MB`, `APP_USER_AGENT` |
-| Processing | extractor and n8n | `OCR_TEXT_THRESHOLD`, `WHISPER_MODEL` |
+| Processing | extractor and n8n | `OCR_TEXT_THRESHOLD`, `WHISPER_MODEL`, `WHISPER_TIMEOUT_SECONDS` |
+| Whisper bounds | extractor | `MAX_AUDIO_MB`, `MAX_WHISPER_AUDIO_SECONDS` |
 | Model provider | n8n | `ANTHROPIC_API_KEY`, model names |
 | Video sources | n8n | `YOUTUBE_CHANNEL_CONGRESO` (shared Senado/Cámara channel) and the per-body `YOUTUBE_CHANNEL_*` IDs; `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR` stays blank — that body has no videos |
 

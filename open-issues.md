@@ -6,8 +6,8 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 18 critical · 7 structural · 5 security · 18 minor (48 total).
-**Status, 2026-10-01:** 42 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+**Summary of counts:** 18 critical · 7 structural · 6 security · 18 minor (49 total).
+**Status, 2026-10-01:** 43 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
 3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
 rolled out — see the last section.
 
@@ -78,6 +78,7 @@ severity *downward*.
   - [CW-47 — Leases identify the workflow, not the run](#cw-47--leases-identify-the-workflow-not-the-run)
 - [Security](#security)
   - [CW-48 — n8n downloads PDFs without the extractor's protections](#cw-48--n8n-downloads-pdfs-without-the-extractors-protections)
+  - [CW-49 — The Whisper audio download is unbounded](#cw-49--the-whisper-audio-download-is-unbounded)
 - [Minor](#minor)
   - [CW-28 — No relevance filter on video](#cw-28--no-relevance-filter-on-video) ▸
   - [CW-29 — The Asamblea de Bolívar channel is empty](#cw-29--the-asamblea-de-bolívar-channel-is-empty) ▸
@@ -1468,6 +1469,54 @@ the parse-error fallback.
 
 **Trade-off.** Text extraction is not counted against the job limit, so a batch of ten
 large text-layer PDFs is parsed concurrently in the extractor, as it used to be in n8n.
+
+### CW-49 — The Whisper audio download is unbounded
+
+**Severity:** security · **Area:** extractor `/transcript`, `wf-ingest-video` · **FIXED**
+
+When captions were missing, `/transcript` downloaded the audio and expanded it to WAV
+for up to 15 minutes before the job limit applied. The download was not counted against
+`EXTRACTOR_MAX_CONCURRENT_JOBS`, not cancelled on client disconnect, and not covered by
+`MAX_DOWNLOAD_MB`. A multi-hour session became several GB of PCM in a temporary
+directory, only for Whisper to time out on it: at the measured speed, the 1500 s budget
+covers about 100 minutes of audio (CW-25 already suggested refusing longer audio).
+
+Reproducing the kill path found a second problem. `_run` killed only the child it
+started. A grandchild (ffmpeg under yt-dlp, tesseract under ocrmypdf) survived holding
+the output pipe, so the `communicate()` after the kill blocked until the grandchild
+finished. A test with a `sleep 60` grandchild took the full 60 s to return.
+
+**Fix.**
+- **Job slot first:** the slot is taken before the audio download, so a saturated
+  extractor answers 429 without fetching anything.
+- **Duration cap:** yt-dlp's `--match-filter "duration <= N"` refuses, in the same
+  request, audio longer than the Whisper budget. N is `WHISPER_TIMEOUT_SECONDS / 0.25`,
+  or `MAX_WHISPER_AUDIO_SECONDS` if set. Live streams have no duration and are refused
+  the same way. Both return 413.
+- **Size cap:** the temporary directory is polled and the process group killed past
+  `MAX_AUDIO_MB` (200). That is the hard bound: yt-dlp's `--max-filesize` only checks
+  the declared size.
+- **No WAV:** faster-whisper decodes the downloaded opus or m4a itself. Checked in the
+  shipped image: both decode to 16 kHz.
+- **Cancellation:** the download runs under the disconnect watcher. Every child runs in
+  its own process group, and a timeout, disconnect or size breach kills the whole group.
+- **`wf-ingest-video`:**
+  - An extractor 429 refunds the attempt without opening the YouTube breaker. That
+    breaker had opened on *any* 429, but YouTube throttling actually arrives as the
+    extractor's 422 carrying yt-dlp's message.
+  - `retryOnFail` is removed from `Obtener transcripción`. As in CW-46, a first-item
+    failure re-ran every call in the batch, including finished Whisper jobs.
+
+Verified by 10 new extractor tests, two of which use real process trees: the old `_run`
+fails the process-group tests and took 120 s to do so. A `wf-ingest-video` routing test
+covers the 429/422 split, and the database harness checks the refund and breaker
+behaviour against Postgres.
+
+**Not changed.** A video refused for length is charged an attempt on each hourly run and
+fails after three. A live stream refused this way can therefore be failed before it
+ends. n8n's 30-minute timeout on `Obtener transcripción` is still shorter than a full
+download plus Whisper; when it fires, the extractor now cancels the work rather than
+finishing it unattended.
 
 ---
 

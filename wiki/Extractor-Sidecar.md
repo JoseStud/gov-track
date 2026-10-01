@@ -44,6 +44,16 @@ The service runs `yt-dlp` in two stages:
 
 VTT parsing removes timestamps, markup, and adjacent duplicate lines. The response records whether text came from `captions` or `whisper`.
 
+The Whisper stage is bounded before anything is downloaded (CW-49):
+
+- the job slot is taken first, so the audio download counts against `EXTRACTOR_MAX_CONCURRENT_JOBS`, and a saturated extractor answers 429 without fetching anything;
+- yt-dlp's own `--match-filter "duration <= N"` refuses, in the same request, audio longer than Whisper can finish in `WHISPER_TIMEOUT_SECONDS` (N defaults to the timeout / 0.25, so 6000 s; override with `MAX_WHISPER_AUDIO_SECONDS`). A live stream has no duration and is refused the same way. Both are 413;
+- the temporary directory is capped at `MAX_AUDIO_MB` while yt-dlp writes, whatever sizes it was told in advance;
+- the audio is not converted to WAV. faster-whisper decodes the downloaded opus or m4a itself; the WAV step expanded a multi-hour session to several GB;
+- the download runs under the same disconnect watcher as Whisper, and every child process runs in its own process group, so a timeout or disconnect kills ffmpeg or tesseract children too. Killing only the leader used to leave them holding the output pipe, and the request then waited for them to finish on their own.
+
+In `wf-ingest-video`, an extractor 429 hands the attempt back without opening the YouTube breaker. YouTube's own throttling arrives as the extractor's 422 carrying yt-dlp's message, and still opens it.
+
 ## Download threat model
 
 The service processes URLs supplied by workflows, but treats them as untrusted:
@@ -53,7 +63,7 @@ The service processes URLs supplied by workflows, but treats them as untrusted:
 - hostnames must match `ALLOWED_DOWNLOAD_HOSTS` or a subdomain;
 - every redirect destination is revalidated;
 - redirects are capped;
-- declared and streamed sizes are bounded by `MAX_DOWNLOAD_MB`;
+- declared and streamed sizes are bounded by `MAX_DOWNLOAD_MB` (PDFs) and `MAX_AUDIO_MB` (Whisper audio);
 - network and subprocess operations have timeouts;
 - an API key protects all processing endpoints.
 

@@ -356,5 +356,38 @@ console.log('\nEmpty claim guard (CW-44)');
   check('node ids are unique within the file', new Set(wf.nodes.map(n => n.id)).size === wf.nodes.length);
 }
 
+// ---- transcript failures: YouTube versus the extractor (CW-49) --------------------------
+console.log('\nTranscript failure routing (CW-49)');
+{
+  // Parameters: id, message, YouTube limited, lease token, extractor saturated.
+  const fail = node('Registrar fallo').parameters;
+  const claim = { id: 'be72cf8c-cc45-4d73-9be2-05e027993f76' };
+  const bind = (prev, error) => new Function('$', '$json', '$prevNode', '$execution',
+    `return (${fail.options.queryReplacement.slice(3, -2)});`)(() => ({ item: { json: claim } }), { error }, { name: prev }, { id: '4711' });
+  const outcome = (prev, error) => { const p = bind(prev, error); return p[2] ? 'youtube' : p[4] ? 'saturated' : 'failure'; };
+  const T = 'Obtener transcripción';
+  check('extractor 429 (slots full) -> saturated, not the YouTube breaker',
+        outcome(T, { httpCode: '429', message: '429 - {"detail":"Extractor is saturated (2/2 transcription jobs)"}' }) === 'saturated');
+  check('yt-dlp HTTP Error 429, relayed as 422 -> youtube',
+        outcome(T, { httpCode: '422', message: 'yt-dlp failed: ERROR: HTTP Error 429: Too Many Requests' }) === 'youtube');
+  check('bot check, relayed as 422 -> youtube',
+        outcome(T, { httpCode: '422', message: "yt-dlp failed: Sign in to confirm you're not a bot" }) === 'youtube');
+  check('too long for Whisper (413) -> failure',
+        outcome(T, { httpCode: '413', message: 'Audio is live or longer than 6000 s' }) === 'failure');
+  check('rate-limit wording from a later node -> failure',
+        outcome('Guardar transcripción', { message: 'rate limit' }) === 'failure' &&
+        outcome('Identificar sesión de video', { message: 'Too Many Requests' }) === 'failure');
+  check('five parameters, lease token at index 3', bind(T, {}).length === 5 && bind(T, {})[3] === 'wf-ingest-video:4711');
+  const q = fail.query;
+  check('saturation refunds the attempt and never opens the breaker',
+        /attempts = CASE WHEN \$3::boolean OR \$5::boolean THEN GREATEST/.test(q) &&
+        /SELECT provider_rate_limited\('youtube', left\(\$2, 2000\)\) WHERE \$3::boolean;/.test(q));
+  check('no comment names a parameter by number',
+        q.split('\n').filter(l => l.trim().startsWith('--')).every(l => !/\$\d/.test(l)));
+  // A first-item failure used to re-run every /transcript call in the batch, finished
+  // Whisper jobs included (the CW-46 retry behaviour).
+  check('Obtener transcripción does not use n8n retries', node(T).retryOnFail !== true);
+}
+
 console.log(fails ? `\n${fails} failing` : '\nall passing');
 process.exit(fails ? 1 : 0);
