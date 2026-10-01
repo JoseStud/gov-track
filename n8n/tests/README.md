@@ -116,3 +116,10 @@ four confident false failures.
 
 Apart from the files named for a specific issue, these cover the provider abstraction only. Everything else about the workflows is still
 verified by running them in a real n8n — see `../README.md`.
+
+`make test` now runs every workflow regression, the extractor tests, TypeScript, a
+production build, and `scripts/test-database.js --n8n`. The latter creates and removes
+its own Postgres container, replays all migrations twice, exercises the exported SQL
+and web data layer, and runs the real summary workflow in an isolated n8n container
+with mocked providers. Node 22.18+ (TypeScript stripping), Docker, and installed web
+npm dependencies are required. No live archive/n8n databases or credentials are used.

@@ -93,3 +93,6 @@ Deploy in dependency order:
 4. web read-model changes.
 
 Backward-compatible contracts allow the stages to overlap. A breaking sidecar response or schema rename requires coordinated rollout and should receive an ADR.
+
+The October 1 archive reset must follow [Preproduction reset and activation](Preproduction-Reset.md).
+Do not truncate before the seven corrected workflows are installed, paused, and idle.

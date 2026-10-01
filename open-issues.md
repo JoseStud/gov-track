@@ -2382,3 +2382,30 @@ docker compose up -d --build
 
 Note that rebuilding also restores the CW-24 breakage until `requests` is added to
 `requirements.txt`.
+
+## October 1 review fixes — implementation complete, rollout blocked
+
+The seven findings in the preproduction reset plan are addressed in code:
+complete checkpoint sets gate consolidation and final persistence; bill stages use local
+occurrence evidence and scheduled agenda wording; migration 013 adds source revisions,
+atomic invalidation and evidence cleanup, with revision guards on success/failure writes;
+bill pages use UUIDs; videos appear in activity/search/detail and link to sessions by explicit
+identity; sessions render existing source summaries separately; forced Whisper bypasses
+caption downloads; source-panel counts aggregate documents independently of cursors.
+
+Verification: 20 extractor tests, 12 workflow test files, TypeScript, production build,
+disposable Postgres migration application/replay and integration regressions, and isolated
+n8n 2.38.7 complete/missing/partial-resume/full-resume runs with mocked model responses.
+The database regressions cover stale success/failure writes, unchanged-byte summary reuse,
+metadata preservation, derived bill/session cleanup, older events, equal numbers in separate
+bodies, video search, multiple recordings, both source arrival orders, ambiguous identities,
+canonical duplicate resolution and zero/one/multiple cursor counts. Production HTTP routes
+were checked for UUID lookup/404 behavior, video details, session source summaries, and
+video search. The explicit reset was tested in disposable Postgres and preserved the
+four bodies, roles, schema, migration history, and a separate n8n database.
+
+Live rollout has **not** occurred. The local n8n installation restart-loops on a root-owned,
+empty configuration mount and its configured database has no workflow tables. Existing
+workflow IDs/credentials cannot be recovered there. Archive data, seeded bodies, roles,
+migration history, and the separate n8n database remain untouched. Restore the intended
+n8n installation, then follow [the reset runbook](wiki/Preproduction-Reset.md).
