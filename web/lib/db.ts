@@ -55,7 +55,7 @@ const activitySQL = `
           source_url, file_url, ocr_used, status, sha256 AS hash, search_vector FROM documents
    UNION ALL
    SELECT id, 'video', body_id, title, published_at, created_at, 'video', source_url,
-          NULL::text, false, status, encode(digest(transcript,'sha256'),'hex'), search_vector FROM videos
+          NULL::text, false, status, transcript_sha256, search_vector FROM videos
  ) a JOIN bodies b ON b.id = a.body_id
  LEFT JOIN LATERAL (SELECT tl_dr, bullets, entities, metadata FROM summaries
    WHERE subject_type = a.kind AND subject_id = a.id AND input_sha256 = a.hash
@@ -176,7 +176,7 @@ export async function getSession(id: string) {
         WHERE ref.id = s.id AND md.id IS NOT NULL
         UNION ALL
         SELECT v.id, 'video', 'video', v.title, v.source_url,
-               encode(digest(v.transcript,'sha256'),'hex'), v.published_at, 3
+               v.transcript_sha256, v.published_at, 3
         FROM videos v WHERE v.session_id = s.id
       ) x
       LEFT JOIN LATERAL (SELECT tl_dr, bullets, metadata FROM summaries

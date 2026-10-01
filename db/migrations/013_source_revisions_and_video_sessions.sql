@@ -5,6 +5,9 @@ ALTER TABLE bill_events ADD COLUMN IF NOT EXISTS provisional_title text;
 ALTER TABLE videos ADD COLUMN IF NOT EXISTS session_id uuid REFERENCES sessions(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS videos_session_idx ON videos(session_id);
 UPDATE videos v SET session_id = s.id FROM sessions s WHERE s.video_id = v.id AND v.session_id IS NULL;
+-- Stored once per write, so read models do not hash every transcript per query.
+ALTER TABLE videos ADD COLUMN IF NOT EXISTS transcript_sha256 text
+ GENERATED ALWAYS AS (encode(public.digest(transcript, 'sha256'), 'hex')) STORED;
 
 CREATE OR REPLACE FUNCTION videos_refresh_search_vector() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -51,6 +54,8 @@ BEGIN
   estado = (SELECT e.stage FROM bill_events e WHERE e.bill_id = b.id ORDER BY e.event_date DESC, e.created_at DESC, e.id DESC LIMIT 1),
   last_movement_at = (SELECT max(e.event_date)::timestamp AT TIME ZONE 'America/Bogota' FROM bill_events e WHERE e.bill_id = b.id)
  WHERE b.id = ANY(affected);
+ -- A bill evidenced only by the revised bytes no longer exists in the archive.
+ DELETE FROM bills b WHERE b.id = ANY(affected) AND NOT EXISTS (SELECT 1 FROM bill_events e WHERE e.bill_id = b.id);
  UPDATE sessions SET agenda_document_id = CASE WHEN agenda_document_id = NEW.id THEN NULL ELSE agenda_document_id END,
  minutes_document_id = CASE WHEN minutes_document_id = NEW.id THEN NULL ELSE minutes_document_id END
  WHERE agenda_document_id = NEW.id OR minutes_document_id = NEW.id;

@@ -12,8 +12,10 @@ DO $$ BEGIN
  IF NOT EXISTS (SELECT 1 FROM schema_migrations WHERE version='013_source_revisions_and_video_sessions') THEN
   RAISE EXCEPTION 'Corrected migration must be installed before reset';
  END IF;
- IF EXISTS (SELECT 1 FROM documents WHERE locked_at IS NOT NULL)
- OR EXISTS (SELECT 1 FROM videos WHERE locked_at IS NOT NULL) THEN
+ -- A retryable failure keeps its lease until a sweep that the paused workflows never run;
+ -- it is recorded after the claim (last_failed_at >= locked_at), so only newer leases count.
+ IF EXISTS (SELECT 1 FROM documents WHERE locked_at IS NOT NULL AND (last_failed_at IS NULL OR last_failed_at < locked_at))
+ OR EXISTS (SELECT 1 FROM videos WHERE locked_at IS NOT NULL AND (last_failed_at IS NULL OR last_failed_at < locked_at)) THEN
   RAISE EXCEPTION 'Processing leases remain; finish executions before reset';
  END IF;
 END $$;

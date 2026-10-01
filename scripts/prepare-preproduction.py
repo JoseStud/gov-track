@@ -44,8 +44,13 @@ for export in exports:
         raise SystemExit(f"Expected one existing workflow: {export['name']}; found {len(matches)}. Nothing changed.")
     current = api('GET', '/workflows/' + matches[0]['id'])
     # Preserve deployed credentials by node identity, rather than exporting secrets.
+    # Postgres nodes added since the deployed import share the workflow's one credential.
+    shared = next((n['credentials'] for n in current['nodes']
+                   if n['type'] == 'n8n-nodes-base.postgres' and n.get('credentials', {}).get('postgres')), None)
     for node in export['nodes']:
         original = next((n for n in current['nodes'] if n['id'] == node['id']), {})
+        if node['type'] == 'n8n-nodes-base.postgres' and not original.get('credentials', {}).get('postgres') and shared:
+            original = {'credentials': shared}
         if node['type'] == 'n8n-nodes-base.postgres' and not original.get('credentials', {}).get('postgres'):
             raise SystemExit(f"Missing deployed Postgres credential: {export['name']} / {node['name']}. Nothing changed.")
         if original.get('credentials'):

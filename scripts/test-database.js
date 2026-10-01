@@ -104,8 +104,7 @@ let client, server, tmp, webProcess;
  // Rebuild only revised evidence, then invalidate with nothing remaining.
  revised=(await run('SELECT * FROM documents WHERE id=$1',[doc.id])).rows[0];await bills(revised,'2026-09-24');
  await run("UPDATE documents SET file_url='https://third-file' WHERE id=$1",[doc.id]);
- const cleared=(await run('SELECT titulo,estado,last_movement_at FROM bills WHERE body_id=$1',[body])).rows[0];
- assert.deepEqual(cleared,{titulo:null,estado:null,last_movement_at:null});
+ assert.equal((await run('SELECT count(*)::int n FROM bills WHERE body_id=$1',[body])).rows[0].n,0);
  console.log('chunk completeness, revision invalidation, stale jobs, summary reuse and bill cleanup passed');
  // Videos: multiple recordings share the session, irrespective of arrival order.
  const identity=new Function(fs.readFileSync(path.join(root,'n8n/code/session-identity.js'),'utf8')+'\nreturn sessionIdentity;')();
