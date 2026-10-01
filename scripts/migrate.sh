@@ -46,6 +46,14 @@ if [ -z "$WEB_PASSWORD" ]; then
   echo "migrate.sh: set WEB_DB_PASSWORD in .env (or the environment) first" >&2
   exit 1
 fi
+# Nor a value that has been published: the old default, or a placeholder from an older
+# .env.example. Writing one of those is exactly what the check above exists to prevent.
+case "$WEB_PASSWORD" in
+  congreso_web|change-me*)
+    echo "migrate.sh: WEB_DB_PASSWORD is a published placeholder; generate one (openssl rand -hex 24)" >&2
+    exit 1
+    ;;
+esac
 read -r -a COMPOSE <<< "${DOCKER_COMPOSE:-docker compose}"
 
 psql_exec() {

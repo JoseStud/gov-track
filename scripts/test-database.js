@@ -240,9 +240,28 @@ let client, server, tmp, webProcess;
   assert.equal(await row('2026-10-01 10:00-05'),undefined,'paused: left for the next hour');
   await run('DELETE FROM provider_state');
   assert.equal((await row('2026-10-01 11:00-05')).items.length,3,'retried once the pause lifts');
+  // Retries stop after three failures since 06:00 that were not rate limits, recorded by
+  // the workflow's own Registrar fallo; started_at is then pinned like now() above.
+  const fail=async(at,error)=>{
+   await workflow('wf-digest','Registrar fallo',{error},{'Recopilar actividad diaria':{body_id:concejo}},env,'Validar digest');
+   await run("UPDATE ingestion_runs SET started_at=$1::timestamptz WHERE workflow='wf-digest' AND started_at=finished_at",[at]);
+   await run('DELETE FROM provider_state');
+  };
+  const rejected={message:'Digest sin titulo'}, throttled={message:'429 - Too Many Requests',httpCode:'429'};
+  for(const at of ['2026-09-30 07:00-05','2026-09-30 08:00-05','2026-09-30 09:00-05']) await fail(at,rejected);
+  assert.ok(await row('2026-10-01 07:00-05'),'yesterday\'s failures do not count today');
+  await fail('2026-10-01 06:00-05',rejected);await fail('2026-10-01 07:00-05',rejected);
+  await fail('2026-10-01 08:00-05',throttled);await fail('2026-10-01 09:00-05',throttled);
+  assert.deepEqual((await run("SELECT metadata->>'rate_limited' AS r, count(*)::int AS n FROM ingestion_runs WHERE workflow='wf-digest' AND started_at>='2026-10-01 06:00-05' GROUP BY 1 ORDER BY 1")).rows,
+   [{r:'false',n:2},{r:'true',n:2}]);
+  assert.ok(await row('2026-10-01 10:00-05'),'two failures and two rate limits: still retried');
+  await fail('2026-10-01 10:00-05',rejected);
+  assert.equal(await row('2026-10-01 11:00-05'),undefined,'third failure today: no more retries');
+  assert.equal(await row('2026-10-01 23:00-05'),undefined,'not later in the day either');
+  await run("DELETE FROM ingestion_runs WHERE workflow='wf-digest'");
   await run("DELETE FROM summaries WHERE subject_id IN (SELECT id FROM documents WHERE body_id=$1) OR subject_id=$2",[concejo,clip.id]);
   await run('DELETE FROM videos WHERE id=$1',[clip.id]);await run('DELETE FROM documents WHERE body_id=$1',[concejo]);
-  console.log('digest: fixed window, current-file summaries, videos, retried hourly until written');
+  console.log('digest: fixed window, current-file summaries, videos, retried hourly until written or failed three times');
  }
  const vids=(await run('SELECT id,session_id FROM videos')).rows;
  assert.equal(vids.find(v=>v.id===v1.id).session_id,vids.find(v=>v.id===v2.id).session_id);

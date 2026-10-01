@@ -38,7 +38,7 @@ Secrets belong in environment or a secret manager, never workflow JSON or Markdo
 
 ## Bootstrap sequence
 
-1. Copy `.env.example` to `.env` and replace default credentials.
+1. Copy `.env.example` to `.env` and fill in the blank credentials (`POSTGRES_PASSWORD`, `WEB_DB_PASSWORD`, `EXTRACTOR_API_KEY`); see the README for the commands.
 2. Build and start the Compose services.
 3. Confirm all health checks.
 4. Apply `001_init.sql` if the database volume already existed.
@@ -72,6 +72,21 @@ Recommended alerts:
 The initial migration is mounted into `/docker-entrypoint-initdb.d` and runs automatically only for a fresh Postgres volume. Existing installations must run migrations explicitly.
 
 Future migrations should be separate, ordered files. Apply them before deploying web or workflow changes that depend on the new schema. Prefer additive changes and backfills before making constraints mandatory.
+
+A migration that changes a function the running workflows call breaks those workflows from the moment it is applied until the new exports are imported. Deactivate the affected workflows first, migrate, import, then reactivate.
+
+### Upgrading to migration 014 (per-run leases)
+
+`014_per_run_leases.sql` replaces the four-argument `lock_summary_subject` with a five-argument one that takes the lease. An old `wf-summarize` still running after the migration makes its first LLM call, then fails at the save and is charged an attempt. It claims three rows every five minutes, so even a short gap wastes calls and attempts, and a row that already had failures can end up `failed`. In order:
+
+1. Deactivate `wf-summarize` in n8n and let its running executions finish (Executions list).
+2. Run `make migrate`, and rebuild the extractor (`docker compose up -d --build extractor`): the new `wf-extract` sends it every PDF, including the ones it used to read itself.
+3. Import the updated exports: `wf-extract`, `wf-bills`, `wf-summarize`, `wf-ingest-video` and `wf-digest` all changed in this release.
+4. Reactivate `wf-summarize`.
+
+The other workflows can stay active: the migration changes nothing they call, and an execution already running keeps its own definition until it ends.
+
+Leases already held in the old form (a bare workflow name, no execution id) are released by each workflow's expired-lease sweep, which matches on the workflow name before the colon.
 
 ## Backup and recovery
 

@@ -12,7 +12,7 @@ n8n is the orchestration layer. Workflow exports live in [`n8n/workflows`](../n8
 | `wf-extract` | Claim `documents.status = new` | document text, hash, type, status | One claimed document per execution path |
 | `wf-summarize` | Extracted documents and transcribed videos | `summaries`, subject status | Idempotent per subject/model/input hash |
 | `wf-bills` | Classified stage-bearing documents | `bills`, `bill_events`, `sessions` | Derived data can be rebuilt from documents |
-| `wf-digest` | Hourly 06:00–23:00 America/Bogota, until each body has today's digest | `digests` | One body/date rollup |
+| `wf-digest` | Hourly 06:00–23:00 America/Bogota, until each body has today's digest or three failures that were not rate limits | `digests` | One body/date rollup |
 
 ## Ingestion topology
 

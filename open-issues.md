@@ -2200,7 +2200,12 @@ Five separate problems, fixed together.
    - the collector returns only bodies without today's digest;
    - the window is fixed to the 24 hours ending at 06:00 Bogotá, so a retry summarises
      exactly what the 06:00 run would have;
-   - nothing runs before 06:00.
+   - nothing runs before 06:00;
+   - retries stop for the day after three failures since 06:00 that were not rate
+     limits. Without this cap, a failure that repeats every hour (a draft the validator
+     always rejects) would cost up to eighteen LLM calls a day per body. `Registrar fallo`
+     marks each `ingestion_runs` row with `metadata.rate_limited`, so rate-limited runs,
+     which the pause already holds back, do not count.
    The collector is still a SELECT by n8n's own rule (`WITH ... SELECT`), so an empty
    result still produces no items.
 5. **Compose fell back to published passwords.** It used `congreso` and `congreso_web`
@@ -2209,7 +2214,9 @@ Five separate problems, fixed together.
    missing variable therefore quietly reset `congreso_web` to the published value. The
    local stack (`/home/anxiarch/gov-track`) was running on the default owner password.
    **Fix:** both passwords are required (`:?`) in Compose, and `migrate.sh` refuses to run
-   without `WEB_DB_PASSWORD`. Postgres applies `POSTGRES_PASSWORD` only when it creates a
+   without `WEB_DB_PASSWORD` or with a published one (`congreso_web`, `change-me*`).
+   `.env.example` ships both passwords blank, so `cp .env.example .env` no longer gets
+   past the check with a placeholder; the README generates them. Postgres applies `POSTGRES_PASSWORD` only when it creates a
    volume, so changing it on an existing volume means `ALTER ROLE` first.
 6. **pytest shipped in the runtime image.** **Fix:** it moved to `requirements-dev.txt`,
    installed only in the Dockerfile's `test` stage. `import pytest` fails in the
@@ -2218,11 +2225,16 @@ Five separate problems, fixed together.
 Verified by `scripts/test-database.js`:
 - **Listings:** search and body pages, through the real web data layer.
 - **Digest collector, with `now()` pinned:** the window edges, current versus stale
-  summaries, videos, duplicates, an existing digest, the pause and its retry, and nothing
-  before 06:00.
+  summaries, videos, duplicates, an existing digest, the pause and its retry, nothing
+  before 06:00, and the three-failure cap, with failures recorded by `Registrar fallo`.
 
-**Not changed.** `.env.example` still holds placeholder passwords (`change-me`), and
-Compose can only require a value, not reject a weak one.
+**Not changed.** Compose can only require a value, not reject a weak one: a password typed
+by hand is not checked. A digest save that fails can lose its `body_id` (Postgres error
+items carry no pairedItem) and then does not count towards the cap.
+
+**Deploy note.** Migration 014 (CW-47) removes the four-argument `lock_summary_subject`.
+Deactivate `wf-summarize` before migrating and reactivate it after importing the new export;
+see [Deployment and operations](wiki/Deployment-and-Operations.md#upgrading-to-migration-014-per-run-leases).
 
 ---
 
