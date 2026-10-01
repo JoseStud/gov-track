@@ -6,8 +6,8 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 18 critical · 7 structural · 6 security · 18 minor (49 total).
-**Status, 2026-10-01:** 43 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+**Summary of counts:** 18 critical · 7 structural · 6 security · 19 minor (50 total).
+**Status, 2026-10-01:** 44 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
 3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
 rolled out — see the last section.
 
@@ -90,6 +90,7 @@ severity *downward*.
   - [CW-41 — The provider switch is all-or-nothing, which is the wrong granularity](#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity) ▸
   - [CW-42 — The pipeline was welded to one vendor's API shape](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape) ▸
   - [CW-44 — An empty claim still produces an error item](#cw-44--an-empty-claim-still-produces-an-error-item) ▸
+  - [CW-50 — `force_ocr` cannot re-OCR pages that already have text](#cw-50--force_ocr-cannot-re-ocr-pages-that-already-have-text) ▸
 - [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
 - [Appendix B — What is working well](#appendix-b--what-is-working-well)
 - [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
@@ -2156,6 +2157,26 @@ first-node failure has to be picked out of a stream of routine ones.
 **Fix.** Guard the claim outputs with an IF on a real identifier (`$json.id` present)
 before the work begins, in each of the claim-based workflows. Not attempted here: it
 touches every workflow's topology, and nothing currently depends on it being wrong.
+
+### CW-50 — `force_ocr` cannot re-OCR pages that already have text
+
+**Severity:** minor · **Area:** `services/extractor/app/main.py` · **FIXED**
+
+`_ocr` always passed `--skip-text`, so ocrmypdf left alone every page that already had
+text. Forcing OCR is meant for a PDF whose text layer is wrong, and that PDF has text on
+every page. The request therefore returned the bad layer unchanged, reported
+`ocr_used: true`, and gave no sign that nothing had been read.
+
+**Fix.** `force_ocr` now runs `--force-ocr`, which rasterises and re-reads every page.
+The automatic path, where the text layer is merely too short, keeps `--skip-text`.
+`--redo-ocr` is not used: it replaces only hidden OCR text and keeps visible text, which
+is where a broken font encoding lives.
+
+**▸ Measured** with the real ocrmypdf 16.7 and Tesseract in the extractor test image:
+- **Fixture:** an image-only "scan" of `PRESUPUESTO GENERAL DE LA NACION`, with an
+  invisible garbled text layer laid over it.
+- **`--skip-text`:** returns the garbled layer, exactly as before.
+- **`--force-ocr`:** returns the text in the image.
 
 ---
 

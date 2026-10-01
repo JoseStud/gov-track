@@ -304,10 +304,16 @@ async def _run(
     return stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
 
 
-async def _ocr(source: Path, destination: Path) -> None:
+async def _ocr(source: Path, destination: Path, force: bool = False) -> None:
+    # --skip-text leaves pages that already carry text alone, which is right when OCR is
+    # only filling in scanned pages. A caller forcing OCR is saying the text layer itself
+    # is wrong (garbled encoding, a bad earlier OCR), and --skip-text returned exactly that
+    # layer while reporting ocr_used (CW-50). --force-ocr rasterises every page and reads
+    # it again. --redo-ocr would not do: it only replaces hidden OCR text and keeps
+    # visible text, which is where a broken font encoding lives.
     await _run(
         "ocrmypdf",
-        "--skip-text",
+        "--force-ocr" if force else "--skip-text",
         "--deskew",
         "--rotate-pages",
         "--optimize",
@@ -423,7 +429,7 @@ async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
         used_ocr = payload.force_ocr or len(text.strip()) < threshold
         if used_ocr:
             async with _job_slot("ocr"):
-                await _guarded(request, _ocr(source, output))
+                await _guarded(request, _ocr(source, output, force=payload.force_ocr))
                 text, pages = await asyncio.to_thread(_extract_pdf, output)
 
         if not text.strip():

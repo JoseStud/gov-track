@@ -14,31 +14,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import main
+from pdfs import pdf
 
 KEY = "k" * 40
 HEADERS = {"x-api-key": KEY}
 URL = "https://www.camara.gov.co/wp-content/uploads/acta.pdf"
 
-
-def pdf(text: str) -> bytes:
-    """A one-page PDF whose only content is `text`, with a correct xref."""
-    lines = "\n".join(f"({text[i:i + 80]}) Tj T*" for i in range(0, len(text), 80))
-    stream = f"BT /F1 9 Tf 11 TL 30 800 Td\n{lines}\nET"
-    objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
-        f"<< /Length {len(stream)} >>\nstream\n{stream}\nendstream",
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-    ]
-    out, offsets = "%PDF-1.4\n", []
-    for index, body in enumerate(objects, start=1):
-        offsets.append(len(out))
-        out += f"{index} 0 obj\n{body}\nendobj\n"
-    xref = len(out)
-    out += f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n" + "".join(f"{o:010d} 00000 n \n" for o in offsets)
-    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
-    return out.encode()
 
 
 LONG_TEXT = "Proyecto de ley por medio del cual se modifica el presupuesto general. " * 10
@@ -64,7 +45,7 @@ def serve(monkeypatch, body: bytes) -> None:
 def ocr_writes(monkeypatch, body: bytes | None) -> list[Path]:
     calls: list[Path] = []
 
-    async def fake_ocr(source: Path, destination: Path) -> None:
+    async def fake_ocr(source: Path, destination: Path, force: bool = False) -> None:
         calls.append(source)
         if body is None:
             raise AssertionError("OCR must not run for this file")

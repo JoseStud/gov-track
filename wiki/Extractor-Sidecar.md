@@ -25,13 +25,17 @@ flowchart TD
     Magic -- yes --> PyPDF[pypdf text extraction]
     PyPDF -- parse error --> OCR
     PyPDF --> Short{Text below threshold?}
-    Short -- no --> Response[Return text and metadata]
+    Short -- no --> Forced{force_ocr?}
+    Forced -- no --> Response[Return text and metadata]
+    Forced -- yes --> OCR
     Short -- yes --> OCR[ocrmypdf + Tesseract spa+eng]
     OCR --> PyPDF2[Extract OCR text]
     PyPDF2 --> Response
 ```
 
 The response includes text, original-file hash, OCR usage, page count, and downloaded byte count. Temporary files disappear when the request completes.
+
+OCR runs in one of two modes. When the text layer is merely too short, `ocrmypdf --skip-text` OCRs the pages that have no text and leaves the others alone. When the caller sends `force_ocr: true` it is saying the text layer itself is wrong (a broken font encoding, a bad earlier OCR), so `--force-ocr` rasterises and re-reads every page (CW-50). `--skip-text` used to apply in both cases and returned the bad layer unchanged while reporting `ocr_used: true`. `--redo-ocr` is not used because it keeps visible text, which is where a broken encoding lives.
 
 This is the only place a document is downloaded: `wf-extract` sends every claimed `file_url` here rather than fetching it in n8n (CW-48). The SHA-256 is computed while streaming, so a request never holds the file in memory. A body that does not start like a PDF (an error page served as 200) is refused before it can take an OCR slot, and a PDF that pypdf cannot parse goes to OCR, which repairs many, instead of failing outright. Text extraction is not counted against `EXTRACTOR_MAX_CONCURRENT_JOBS`; only OCR and Whisper are.
 
