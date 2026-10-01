@@ -31,69 +31,23 @@
       "parameters": { "conditions": { "options": { "caseSensitive": true, "typeValidation": "strict" }, "conditions": [{ "leftValue": "={{ Boolean($json.id) }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true } }], "combinator": "and" } }
     },
     {
-      "id": "download-pdf",
-      "name": "Descargar PDF",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
-      "position": [-540, 0],
-      "onError": "continueErrorOutput",
-      "retryOnFail": true,
-      "maxTries": 3,
-      "waitBetweenTries": 5000,
-      "parameters": {
-        "url": "={{ $json.file_url }}",
-        "sendHeaders": true,
-        "headerParameters": { "parameters": [{ "name": "User-Agent", "value": "={{ $env.APP_USER_AGENT }}" }] },
-        "options": { "response": { "response": { "responseFormat": "file", "outputPropertyName": "data" } }, "timeout": 120000 }
-      }
-    },
-    {
-      "id": "hash-pdf",
-      "name": "Calcular SHA-256",
+      "id": "assess-text",
+      "name": "Evaluar texto y título",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [-320, 0],
       "onError": "continueErrorOutput",
       "parameters": {
-        "mode": "runOnceForAllItems",
-        "jsCode": "const crypto = require('crypto');\nconst input = $input.all();\nconst out = [];\nfor (let index = 0; index < input.length; index++) {\n  const item = input[index];\n  // itemMatching(), not claims[index]: Descargar PDF has an error output, so its\n  // success branch can carry fewer items than the claim produced, and positional\n  // matching would then attribute one document's hash and title to a different row.\n  const claim = $('Reclamar documento').itemMatching(index);\n  const buffer = await this.helpers.getBinaryDataBuffer(index, 'data');\n  out.push({\n    json: { ...claim.json, ...item.json, sha256: crypto.createHash('sha256').update(buffer).digest('hex') },\n    binary: item.binary,\n    pairedItem: { item: index },\n  });\n}\nreturn out;"
-      }
-    },
-    {
-      "id": "extract-file",
-      "name": "Extraer texto n8n",
-      "type": "n8n-nodes-base.extractFromFile",
-      "typeVersion": 1,
-      "position": [-100, 0],
-      "onError": "continueErrorOutput",
-      "parameters": { "operation": "pdf", "binaryPropertyName": "data", "options": {} }
-    },
-    {
-      "id": "assess-text",
-      "name": "Evaluar texto y título",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [120, 0],
-      "onError": "continueErrorOutput",
-      "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "const claimed = $('Reclamar documento').item.json;\nconst hashed = $('Calcular SHA-256').item.json;\nconst text = String($json.text || $json.data || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, source_revision: claimed.source_revision, title: claimed.title, file_url: claimed.file_url, sha256: hashed.sha256, text, needs_ocr: text.length < Number($env.OCR_TEXT_THRESHOLD || 500), doc_type: docType, needs_classification: !docType } };"
+        "jsCode": "// The extractor downloaded the file, hashed its bytes and decided on OCR itself\n// (POST /pdf-text with min_text_chars). Only the title is still read here.\nconst claimed = $('Reclamar documento').item.json;\nconst text = String($json.text || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, source_revision: claimed.source_revision, title: claimed.title, file_url: claimed.file_url, sha256: $json.sha256, text, ocr_used: $json.ocr_used === true, page_count: $json.page_count ?? null, doc_type: docType, needs_classification: !docType } };"
       }
     },
     {
-      "id": "if-ocr",
-      "name": "¿Necesita OCR?",
-      "type": "n8n-nodes-base.if",
-      "typeVersion": 2.2,
-      "position": [340, 0],
-      "parameters": { "conditions": { "options": { "caseSensitive": true, "typeValidation": "strict" }, "conditions": [{ "leftValue": "={{ $json.needs_ocr }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true } }], "combinator": "and" } }
-    },
-    {
-      "id": "ocr-sidecar",
-      "name": "OCR sidecar",
+      "id": "extract-sidecar",
+      "name": "Extraer texto en sidecar",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
-      "position": [570, -100],
+      "position": [-540, 0],
       "onError": "continueErrorOutput",
       "parameters": {
         "method": "POST",
@@ -103,28 +57,9 @@
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
-        "body": "={{ JSON.stringify({ url: $('Evaluar texto y título').item.json.file_url, min_text_chars: Number($env.OCR_TEXT_THRESHOLD || 500) }) }}",
+        "body": "={{ JSON.stringify({ url: $json.file_url, min_text_chars: Number($env.OCR_TEXT_THRESHOLD || 500) }) }}",
         "options": { "timeout": 900000 }
       }
-    },
-    {
-      "id": "normalize-ocr",
-      "name": "Normalizar OCR",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [790, -100],
-      "onError": "continueErrorOutput",
-      "parameters": { "mode": "runOnceForEachItem", "jsCode": "const base = $('Evaluar texto y título').item.json;\nreturn { json: { ...base, text: $json.text, sha256: $json.sha256 || base.sha256, ocr_used: true, page_count: $json.page_count } };" }
-    },
-    {
-      "id": "normalize-direct",
-      "name": "Usar texto directo",
-      "type": "n8n-nodes-base.set",
-      "typeVersion": 3.4,
-      "position": [570, 110],
-      "parameters": { "assignments": { "assignments": [
-        { "id": "direct-ocr", "name": "ocr_used", "type": "boolean", "value": false }
-      ] }, "includeOtherFields": true }
     },
     {
       "id": "if-classify",
@@ -190,9 +125,9 @@
       ],
       "parameters": {
         "operation": "executeQuery",
-        "query": "-- Three outcomes, decided in queryReplacement from the node that failed:\n--   rate limited: the classifier's provider throttled us. Refund the attempt, release\n--     the row and open that provider's pause. Only Clasificar titulo economico can\n--     reach this: a 503 from a government site or the extractor used to open the LLM\n--     pause too, stalling extraction, summaries and the digest for no LLM reason.\n--   saturated: the extractor refused the OCR job because its job slots were full.\n--     Nothing is wrong with the document or the LLM. Refund the attempt and shorten\n--     the lease so the row is reclaimed in about five minutes, when a slot has likely\n--     freed, rather than re-downloaded on every two-minute tick.\n--   anything else: charge the attempt as before.\n-- Comments here never name a parameter by number: the node substitutes those as text,\n-- even inside a comment, and an error message containing a newline would end it.\nUPDATE documents SET\n  attempts = CASE WHEN $3::boolean OR $6::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT ($3::boolean OR $6::boolean) AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN $6::boolean THEN now() - interval '15 minutes' WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN NOT $6::boolean AND ($3::boolean OR attempts >= 3) THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid AND source_revision = $5::int AND locked_by = $7;\n\nSELECT provider_rate_limited($4, left($2, 2000)) WHERE $3::boolean;",
+        "query": "-- Three outcomes, decided in queryReplacement from the node that failed:\n--   rate limited: the classifier's provider throttled us. Refund the attempt, release\n--     the row and open that provider's pause. Only Clasificar titulo economico can\n--     reach this: a 503 from a government site or the extractor used to open the LLM\n--     pause too, stalling extraction, summaries and the digest for no LLM reason.\n--   saturated: the extractor refused an OCR job because its job slots were full.\n--     Nothing is wrong with the document or the LLM. Refund the attempt and shorten\n--     the lease so the row is reclaimed in about five minutes, when a slot has likely\n--     freed, rather than re-downloaded on every two-minute tick.\n--   anything else: charge the attempt as before.\n-- Comments here never name a parameter by number: the node substitutes those as text,\n-- even inside a comment, and an error message containing a newline would end it.\nUPDATE documents SET\n  attempts = CASE WHEN $3::boolean OR $6::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT ($3::boolean OR $6::boolean) AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN $6::boolean THEN now() - interval '15 minutes' WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN NOT $6::boolean AND ($3::boolean OR attempts >= 3) THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid AND source_revision = $5::int AND locked_by = $7;\n\nSELECT provider_rate_limited($4, left($2, 2000)) WHERE $3::boolean;",
         "options": {
-          "queryReplacement": "={{ [(() => { try { return $('Reclamar documento').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { if ($prevNode.name !== 'Clasificar título económico') return false; const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })(), (() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })(), (() => { try { return $('Reclamar documento').item.json.source_revision } catch { return null } })(), (() => { if ($prevNode.name !== 'OCR sidecar') return false; const e = $json.error || {}; return String(e.httpCode ?? e.status ?? e.code ?? '') === '429'; })(), 'wf-extract:' + $execution.id] }}"
+          "queryReplacement": "={{ [(() => { try { return $('Reclamar documento').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { if ($prevNode.name !== 'Clasificar título económico') return false; const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })(), (() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })(), (() => { try { return $('Reclamar documento').item.json.source_revision } catch { return null } })(), (() => { if ($prevNode.name !== 'Extraer texto en sidecar') return false; const e = $json.error || {}; return String(e.httpCode ?? e.status ?? e.code ?? '') === '429'; })(), 'wf-extract:' + $execution.id] }}"
         }
       }
     },
@@ -215,15 +150,9 @@
   "connections": {
     "Cada 2 minutos": { "main": [[{"node": "Recuperar leases vencidos", "type": "main", "index": 0}]] },
     "Reclamar documento": { "main": [[{ "node": "¿Hay documento reclamado?", "type": "main", "index": 0 }]] },
-    "¿Hay documento reclamado?": { "main": [[{ "node": "Descargar PDF", "type": "main", "index": 0 }], []] },
-    "Descargar PDF": { "main": [[{"node": "Calcular SHA-256", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Calcular SHA-256": { "main": [[{"node": "Extraer texto n8n", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Extraer texto n8n": { "main": [[{"node": "Evaluar texto y título", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Evaluar texto y título": { "main": [[{"node": "¿Necesita OCR?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "¿Necesita OCR?": { "main": [[{ "node": "OCR sidecar", "type": "main", "index": 0 }], [{ "node": "Usar texto directo", "type": "main", "index": 0 }]] },
-    "OCR sidecar": { "main": [[{"node": "Normalizar OCR", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Normalizar OCR": { "main": [[{"node": "¿Título no reconocido?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
-    "Usar texto directo": { "main": [[{ "node": "¿Título no reconocido?", "type": "main", "index": 0 }]] },
+    "¿Hay documento reclamado?": { "main": [[{ "node": "Extraer texto en sidecar", "type": "main", "index": 0 }], []] },
+    "Extraer texto en sidecar": { "main": [[{"node": "Evaluar texto y título", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Evaluar texto y título": { "main": [[{"node": "¿Título no reconocido?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "¿Título no reconocido?": { "main": [[{ "node": "Clasificar título económico", "type": "main", "index": 0 }], [{ "node": "Guardar extracción", "type": "main", "index": 0 }]] },
     "Clasificar título económico": { "main": [[{"node": "Aplicar clasificación", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Aplicar clasificación": { "main": [[{"node": "Guardar extracción", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },

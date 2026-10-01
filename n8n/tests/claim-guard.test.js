@@ -39,7 +39,7 @@ const guardPasses = (guard, json) => {
 const PLACEHOLDER = { success: true };
 
 const CASES = [
-  { file: 'wf-extract.json', claims: ['Reclamar documento'], work: 'Descargar PDF',
+  { file: 'wf-extract.json', claims: ['Reclamar documento'], work: 'Extraer texto en sidecar',
     row: { id: '6f1c2c1e-0000-4000-8000-000000000001', title: 'Acta 12', file_url: 'https://x/a.pdf' } },
   { file: 'wf-bills.json', claims: ['Reclamar documento resumido'], work: 'Derivar identidad y etapa',
     row: { id: '6f1c2c1e-0000-4000-8000-000000000002', title: 'Proyecto de Ley 1 de 2025' } },

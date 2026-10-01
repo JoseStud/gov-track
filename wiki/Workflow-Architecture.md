@@ -54,13 +54,8 @@ The Senado workflow extracts `/orden-del-dia-senado/{id}-{slug}/file` links from
 
 ```mermaid
 flowchart TD
-    Claim[Claim new document] --> Download[Download PDF]
-    Download --> Native[Extract text in n8n]
-    Native --> Threshold{Text above threshold?}
-    Threshold -- yes --> Hash[Hash and persist]
-    Threshold -- no --> OCR[POST extractor /pdf-text]
-    OCR --> Hash
-    Hash --> Regex{Known title pattern?}
+    Claim[Claim new document] --> Sidecar[POST extractor /pdf-text]
+    Sidecar --> Regex{Known title pattern?}
     Regex -- yes --> Classify[Assign document type]
     Regex -- no --> CheapModel[Fallback classifier]
     Classify --> Relevance{Relevant?}
@@ -68,6 +63,8 @@ flowchart TD
     Relevance -- yes --> Ready[status = extracted]
     Relevance -- no --> Skip[Keep extracted; no summary]
 ```
+
+n8n never downloads the document. It sends the claimed `file_url` to the extractor, which fetches the file once under its download policy (HTTPS, allow-listed hosts, redirects re-checked, `MAX_DOWNLOAD_MB`), hashes the bytes while streaming, reads the text layer and runs OCR only when the text is shorter than `OCR_TEXT_THRESHOLD` (CW-48). An extractor 429 means its OCR slots are full; the row is deferred about five minutes without spending an attempt (CW-46).
 
 Regex classification recognizes orders of the day, actas, acuerdos, `P.A.`, ponencias, ordenanzas, and resoluciones. Administrative noise is stopped before summarization.
 

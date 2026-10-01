@@ -33,7 +33,6 @@ YOUTUBE_CHANNEL_SENADO=
 # Leave blank: the Asamblea de Bolívar has no videos on YouTube (CW-29).
 YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR=
 YOUTUBE_CHANNEL_CONCEJO_CARTAGENA=
-NODE_FUNCTION_ALLOW_BUILTIN=crypto
 
 # Required. n8n blocks $env access inside expressions by default, and every workflow
 # here reads $env. Without this, all seven fail immediately with "access to env vars

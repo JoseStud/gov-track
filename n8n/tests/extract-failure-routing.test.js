@@ -1,8 +1,8 @@
-// CW-45 / CW-46: wf-extract's Registrar fallo receives the error output of nine nodes, and
-// what an error means depends on which node raised it.
+// CW-45 / CW-46 / CW-48: wf-extract's Registrar fallo receives the error output of five
+// nodes, and what an error means depends on which node raised it.
 //
 //   CW-45: a 429/503 used to open the LLM provider pause whichever node produced it, so a
-//   government site answering 503 to Descargar PDF, or the extractor's own "saturated"
+//   government site answering 503 to the PDF download, or the extractor's own "saturated"
 //   429, stalled extraction, summaries and the digest. Only the classifier's HTTP call
 //   speaks for the LLM provider now.
 //
@@ -10,6 +10,9 @@
 //   n8n sends every item of a batch at once (the node's "batching" option only staggers
 //   start times; it does not wait for responses). That refusal is now its own outcome:
 //   the row is deferred without being charged an attempt.
+//
+//   CW-48: n8n no longer downloads the PDF at all. The extractor fetches it once, with its
+//   host allowlist, redirect checks and size cap, and decides on OCR itself.
 //
 // Registrar fallo tells the sources apart by $prevNode.name, which in n8n 2.38.7 is the
 // node whose output started this run (executeData.source.main[0].previousNode).
@@ -42,12 +45,12 @@ const outcome = (prev, error) => {
 };
 
 const CLASSIFIER = 'Clasificar título económico';
-const OCR = 'OCR sidecar';
+const OCR = 'Extraer texto en sidecar';
 const http = (code, message = 'Request failed') => ({ httpCode: String(code), message });
 
 console.log('== every node that feeds Registrar fallo');
 const feeders = sources('Registrar fallo');
-check('nine nodes feed it', feeders.length === 9, feeders.map(f => f.from).join(', '));
+check('five nodes feed it', feeders.length === 5, feeders.map(f => f.from).join(', '));
 check('each through its error output (index 1)', feeders.every(f => f.output === 1),
       JSON.stringify(feeders.filter(f => f.output !== 1)));
 for (const { from } of feeders) {
@@ -66,8 +69,10 @@ check('500 -> failure', outcome(CLASSIFIER, http(500, 'Internal Server Error')) 
 check('400 -> failure', outcome(CLASSIFIER, http(400, 'Bad Request')) === 'failure');
 
 console.log('\n== rate-limit wording elsewhere does not pause the LLM');
-check('Descargar PDF body mentioning a rate limit -> failure',
-      outcome('Descargar PDF', http(403, 'rate limit exceeded for this IP')) === 'failure');
+check('source 503, proxied by the extractor as 502 -> failure',
+      outcome(OCR, http(502, 'Source returned 503 for https://www.camara.gov.co/a.pdf')) === 'failure');
+check('source error body mentioning a rate limit -> failure',
+      outcome(OCR, http(422, 'Source returned 403: rate limit exceeded for this IP')) === 'failure');
 check('Aplicar clasificación error quoting "quota" -> failure',
       outcome('Aplicar clasificación', { message: 'Clasificador devolvio 0 etiquetas validas: "quota"' }) === 'failure');
 check('Guardar extracción error -> failure',
@@ -106,7 +111,7 @@ console.log('\n== the query');
         /SELECT provider_rate_limited\(\$4, left\(\$2, 2000\)\) WHERE \$3::boolean;/.test(q));
 }
 
-console.log('\n== OCR sidecar does not use n8n retries');
+console.log('\n== the extractor call does not use n8n retries');
 {
   // n8n 2.38.7 retries a node only when the FIRST item of its main output is an error,
   // and then re-runs the whole node: every OCR job in the batch, including ones that
@@ -114,6 +119,32 @@ console.log('\n== OCR sidecar does not use n8n retries');
   const ocr = nodeIn(OCR);
   check('retryOnFail is off', ocr.retryOnFail !== true, ocr.retryOnFail);
   check('errors still go to the error output', ocr.onError === 'continueErrorOutput', ocr.onError);
+}
+
+console.log('\n== n8n never downloads the document itself (CW-48)');
+{
+  const http = wf.nodes.filter(n => n.type === 'n8n-nodes-base.httpRequest');
+  const sidecar = nodeIn(OCR);
+  check('exactly two HTTP nodes: the extractor and the classifier',
+        http.map(n => n.name).sort().join() === [CLASSIFIER, OCR].sort().join(), http.map(n => n.name).join());
+  check('the extractor call goes to EXTRACTOR_URL', /\$env\.EXTRACTOR_URL \+ '\/pdf-text'/.test(sidecar.parameters.url));
+  check('and passes the claimed file_url to it, not a download of it',
+        /url: \$json\.file_url/.test(sidecar.parameters.body) && !/file_url/.test(sidecar.parameters.url));
+  check('no HTTP node fetches file_url directly', http.every(n => !/file_url/.test(n.parameters.url)));
+  check('no binary handling left in n8n',
+        !wf.nodes.some(n => n.type === 'n8n-nodes-base.extractFromFile' || /getBinaryDataBuffer|require\(/.test(n.parameters.jsCode || '')));
+  // Evaluar texto y título now takes text, hash and OCR flag from the extractor's answer.
+  const assess = new Function('$json', '$', nodeIn('Evaluar texto y título').parameters.jsCode);
+  const claimRow = { id: CLAIM.id, source_revision: 3, title: 'Acta 12 de 2026', file_url: 'https://www.camara.gov.co/a.pdf' };
+  const out = assess({ text: '  Texto del acta  ', sha256: 'f'.repeat(64), ocr_used: true, page_count: 7, bytes_downloaded: 10 },
+                     () => ({ item: { json: claimRow } })).json;
+  check('assess: hash, OCR flag and pages come from the extractor',
+        out.sha256 === 'f'.repeat(64) && out.ocr_used === true && out.page_count === 7, JSON.stringify(out));
+  check('assess: identity and revision come from the claim', out.id === CLAIM.id && out.source_revision === 3);
+  check('assess: title still typed by regex', out.doc_type === 'acta' && out.needs_classification === false);
+  check('assess: text trimmed', out.text === 'Texto del acta', out.text);
+  check('the claim feeds the extractor through the guard only',
+        JSON.stringify(sources(OCR)) === JSON.stringify([{ from: '¿Hay documento reclamado?', output: 0 }]), JSON.stringify(sources(OCR)));
 }
 
 console.log(fails ? `\n${fails} FAILURES` : '\nall failure-routing checks passed');

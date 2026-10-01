@@ -164,7 +164,12 @@ def _require_api_key(x_api_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
-async def _download(url: str, destination: Path) -> int:
+async def _download(url: str, destination: Path) -> tuple[int, str]:
+    """Stream `url` to `destination`; return (bytes written, sha256 hex).
+
+    The hash is taken while streaming. Reading the file back to hash it held up to
+    MAX_DOWNLOAD_MB in memory per request, and every PDF now comes through here.
+    """
     max_bytes = int(os.getenv("MAX_DOWNLOAD_MB", "100")) * 1024 * 1024
     headers = {"User-Agent": os.getenv("APP_USER_AGENT", "CongresoWatch/0.1")}
     current_url = url
@@ -195,15 +200,23 @@ async def _download(url: str, destination: Path) -> int:
                     raise HTTPException(status_code=413, detail="Remote file is too large")
 
                 downloaded = 0
+                digest = hashlib.sha256()
                 with destination.open("wb") as output:
                     async for chunk in response.aiter_bytes(64 * 1024):
                         downloaded += len(chunk)
                         if downloaded > max_bytes:
                             raise HTTPException(status_code=413, detail="Remote file exceeded size limit")
+                        digest.update(chunk)
                         output.write(chunk)
-                return downloaded
+                return downloaded, digest.hexdigest()
 
     raise HTTPException(status_code=502, detail="Too many redirects")
+
+
+def _looks_like_pdf(path: Path) -> bool:
+    # Readers accept junk before the header, so look a little past the first byte.
+    with path.open("rb") as handle:
+        return b"%PDF-" in handle.read(1024)
 
 
 def _extract_pdf(path: Path) -> tuple[str, int]:
@@ -320,14 +333,18 @@ async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
     with tempfile.TemporaryDirectory(prefix="congreso-pdf-") as temp_dir:
         source = Path(temp_dir) / "source.pdf"
         output = Path(temp_dir) / "ocr.pdf"
-        downloaded = await _download(url, source)
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        downloaded, digest = await _download(url, source)
+        # An error page served as 200 is the common case here. Refusing it now keeps it
+        # from taking an OCR slot only to fail there.
+        if not _looks_like_pdf(source):
+            raise HTTPException(status_code=422, detail="Downloaded file is not a PDF")
 
         try:
             text, pages = await asyncio.to_thread(_extract_pdf, source)
-        except Exception as exc:
-            if not payload.force_ocr:
-                raise HTTPException(status_code=422, detail=f"Unable to read PDF: {exc}") from exc
+        except Exception:
+            # pypdf is stricter than the pdf.js parser n8n used before every document
+            # came through here. A PDF it cannot parse goes to OCR, which repairs many,
+            # instead of failing outright; if OCR cannot read it either, that is a 422.
             text, pages = "", 0
 
         used_ocr = payload.force_ocr or len(text.strip()) < threshold

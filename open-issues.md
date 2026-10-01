@@ -6,8 +6,8 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 18 critical · 7 structural · 4 security · 18 minor (47 total).
-**Status, 2026-10-01:** 41 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+**Summary of counts:** 18 critical · 7 structural · 5 security · 18 minor (48 total).
+**Status, 2026-10-01:** 42 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
 3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
 rolled out — see the last section.
 
@@ -77,6 +77,7 @@ severity *downward*.
 - [Structural](#structural)
   - [CW-47 — Leases identify the workflow, not the run](#cw-47--leases-identify-the-workflow-not-the-run)
 - [Security](#security)
+  - [CW-48 — n8n downloads PDFs without the extractor's protections](#cw-48--n8n-downloads-pdfs-without-the-extractors-protections)
 - [Minor](#minor)
   - [CW-28 — No relevance filter on video](#cw-28--no-relevance-filter-on-video) ▸
   - [CW-29 — The Asamblea de Bolívar channel is empty](#cw-29--the-asamblea-de-bolívar-channel-is-empty) ▸
@@ -1040,10 +1041,11 @@ again, including the ones that had already finished.
 and the lease shortened, so the row is reclaimed in about five minutes rather than being
 re-downloaded on every tick. `retryOnFail` is removed from `OCR sidecar`.
 
-**Still open.** Surplus OCR documents are still downloaded by n8n and by the extractor
-before being refused. The extractor could refuse before downloading when it is already
-full. The same first-item retry behavior applies to `Descargar PDF` and the classifier,
-where a re-run costs less but still repeats work.
+**Still open.** Since CW-48 the node is `Extraer texto en sidecar` and n8n no longer
+downloads anything. A surplus OCR document is still downloaded once by the extractor
+before being refused; the extractor could refuse earlier when it is already full. The
+same first-item retry behavior still applies to the classifier, where a re-run costs
+less but still repeats work.
 
 ---
 
@@ -1432,6 +1434,40 @@ developer conveniences.
 **Fix.** Bind to loopback only (`127.0.0.1:5432:5432`) at minimum, or move the port
 publish into a `docker-compose.override.yml` that is not used in deployment. Same for
 extractor `8099` per CW-13.
+
+### CW-48 — n8n downloads PDFs without the extractor's protections
+
+**Severity:** security · **Area:** `wf-extract`, extractor · **FIXED**
+
+`Descargar PDF` fetched `file_url` straight from the feed in n8n: no host allowlist, no
+HTTPS requirement, no redirect re-check and no size cap, with the whole body held as
+n8n binary data. The extractor's download policy applied only to the second download it
+made for OCR, so every OCR'd PDF was fetched twice and only one fetch was protected.
+n8n's HTTP Request node has no maximum-size option, so the download could not be made
+safe where it was.
+
+**Fix.** `wf-extract` sends the claimed `file_url` to the extractor's `/pdf-text` for
+every document. The extractor downloads it once under its policy, hashes the bytes while
+streaming (it used to read the file back into memory to hash it), reads the text layer
+and runs OCR only below `OCR_TEXT_THRESHOLD`. Seven nodes are gone: download, hash,
+pdf.js extraction, the OCR branch and its two normalisers. With them goes the only
+`require('crypto')`, so `NODE_FUNCTION_ALLOW_BUILTIN=crypto` is no longer needed.
+
+pypdf is stricter than pdf.js, so two extractor changes come with the move. A body that
+does not start like a PDF (an error page served as 200) is refused with 422 before it can
+take an OCR slot. A PDF that pypdf cannot parse goes to OCR instead of failing outright.
+
+Every `file_url` in the live archive (193 rows on three hosts) is HTTPS and allow-listed,
+and every ingest adapter builds HTTPS URLs on allow-listed hosts.
+
+**▸ Measured** in isolated n8n 2.38.7 by `scripts/test-database.js --n8n`. The mock
+extractor records every path requested of it, and n8n asked it for no document directly.
+The success path stored the extractor's hash, OCR flag and page count. New extractor
+tests cover the streamed hash, the size cap, redirect re-checks, error-page refusal and
+the parse-error fallback.
+
+**Trade-off.** Text extraction is not counted against the job limit, so a batch of ten
+large text-layer PDFs is parsed concurrently in the extractor, as it used to be in n8n.
 
 ---
 

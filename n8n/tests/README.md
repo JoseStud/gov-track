@@ -111,12 +111,16 @@ extract/summarize/bills/digest workflows uses a session-time-zone date (`CURRENT
 `session_date` stay on the Bogotá day across the 19:00-midnight window where UTC has
 already rolled over.
 
-**`extract-failure-routing.test.js`** covers CW-45 and CW-46. It evaluates `wf-extract`'s
-`Registrar fallo` parameters as each of its nine sources with 429, 503 and 529 errors:
-only `Clasificar título económico` may report a provider rate limit, and only an
-`OCR sidecar` 429 counts as extractor saturation. It also checks that no comment in the
+**`extract-failure-routing.test.js`** covers CW-45, CW-46 and CW-48. It evaluates
+`wf-extract`'s `Registrar fallo` parameters as each of its five sources with 429, 503 and 529
+errors: only `Clasificar título económico` may report a provider rate limit, and only an
+`Extraer texto en sidecar` 429 counts as extractor saturation. For CW-48 it checks that n8n
+never downloads the document itself. The only HTTP nodes are the extractor call, which
+receives `file_url` in its body, and the classifier. No binary handling or `require` is
+left, and `Evaluar texto y título` takes the hash, OCR flag and page count from the
+extractor's answer. It also checks that no comment in the
 query names a parameter by number, because the Postgres node substitutes those as text,
-comments included. Finally it checks that `OCR sidecar` has no `retryOnFail`. The same
+comments included. It also checks that the extractor call has no `retryOnFail`. The same
 three outcomes run against real Postgres and inside an isolated n8n in
 `scripts/test-database.js`.
 
