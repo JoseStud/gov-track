@@ -6,8 +6,8 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 16 critical · 6 structural · 4 security · 18 minor (44 total).
-**Status, 2026-10-01:** 38 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+**Summary of counts:** 18 critical · 6 structural · 4 security · 18 minor (46 total).
+**Status, 2026-10-01:** 40 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
 3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
 rolled out — see the last section.
 
@@ -72,6 +72,8 @@ severity *downward*.
   - [CW-36 — The video RSS parser has never worked](#cw-36--the-video-rss-parser-has-never-worked) ▸
   - [CW-40 — A provider rate limit permanently fails good documents](#cw-40--a-provider-rate-limit-permanently-fails-good-documents) ▸
   - [CW-43 — Summaries are attributed to a model that may not have written them](#cw-43--summaries-are-attributed-to-a-model-that-may-not-have-written-them) ▸
+  - [CW-45 — Any 429 or 503 during extraction pauses all LLM work](#cw-45--any-429-or-503-during-extraction-pauses-all-llm-work) ▸
+  - [CW-46 — One OCR-heavy batch saturates the extractor](#cw-46--one-ocr-heavy-batch-saturates-the-extractor) ▸
 - [Structural](#structural)
 - [Security](#security)
 - [Minor](#minor)
@@ -1000,6 +1002,47 @@ Verified end to end against a provider returning real 429s:
 The cooldown is surfaced on the homepage next to the backlog, so an operator can tell
 "the queue is not moving" apart from "the queue is not moving because the provider is
 throttling us".
+
+### CW-45 — Any 429 or 503 during extraction pauses all LLM work
+
+**Severity:** critical · **Area:** `wf-extract` · **FIXED**
+
+`Registrar fallo` takes the error output of nine nodes, but CW-40's rate-limit test looked
+only at the error: any 429/529/503, or rate-limit wording, called
+`provider_rate_limited('llm')`. A government site answering 503 to `Descargar PDF`, or
+the extractor's own "saturated" 429 to `OCR sidecar`, opened the LLM pause, which backs
+off to 30 minutes and gates extraction, summaries and the digest.
+
+**Fix.** `Registrar fallo` reads `$prevNode.name` and only `Clasificar título económico`
+can be rate-limited. Other 429/503s are ordinary failures that cost an attempt.
+
+**▸ Measured** in an isolated n8n 2.38.7 by `scripts/test-database.js --n8n`: one
+execution, three documents failing at three different nodes, and only the classifier's
+429 opened the breaker. `n8n/tests/extract-failure-routing.test.js` fails 31 checks
+against the previous workflow.
+
+### CW-46 — One OCR-heavy batch saturates the extractor
+
+**Severity:** critical · **Area:** `wf-extract`, extractor · **FIXED**
+
+A claim takes up to 10 documents and the HTTP Request node sends all of them at once,
+while the extractor accepts `EXTRACTOR_MAX_CONCURRENT_JOBS` (2) and answers the rest
+429. Before CW-45 that opened the LLM pause. The obvious fix does not work: in n8n
+2.38.7 the node's *batching* option only staggers request starts and never waits for a
+response. Overlapping two-minute executions would saturate the extractor anyway.
+
+n8n's `retryOnFail` made it worse. It retries only when the *first* item of the main
+output is an error, and then re-runs the whole node, so every OCR job in the batch ran
+again, including the ones that had already finished.
+
+**Fix.** An extractor 429 from `OCR sidecar` is its own outcome: the attempt is refunded
+and the lease shortened, so the row is reclaimed in about five minutes rather than being
+re-downloaded on every tick. `retryOnFail` is removed from `OCR sidecar`.
+
+**Still open.** Surplus OCR documents are still downloaded by n8n and by the extractor
+before being refused. The extractor could refuse before downloading when it is already
+full. The same first-item retry behavior applies to `Descargar PDF` and the classifier,
+where a re-run costs less but still repeats work.
 
 ---
 

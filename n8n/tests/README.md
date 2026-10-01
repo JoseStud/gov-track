@@ -13,6 +13,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/extract-duplicate.test.js
     node n8n/tests/bill-title.test.js
     node n8n/tests/timezone.test.js
+    node n8n/tests/extract-failure-routing.test.js
 
 All read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -108,6 +109,15 @@ extract/summarize/bills/digest workflows uses a session-time-zone date (`CURRENT
 `now()::date`, `date_trunc` on `now()`), and wf-bills' derived `event_date` / fallback
 `session_date` stay on the Bogotá day across the 19:00-midnight window where UTC has
 already rolled over.
+
+**`extract-failure-routing.test.js`** covers CW-45 and CW-46. It evaluates `wf-extract`'s
+`Registrar fallo` parameters as each of its nine sources with 429, 503 and 529 errors:
+only `Clasificar título económico` may report a provider rate limit, and only an
+`OCR sidecar` 429 counts as extractor saturation. It also checks that no comment in the
+query names a parameter by number, because the Postgres node substitutes those as text,
+comments included. Finally it checks that `OCR sidecar` has no `retryOnFail`. The same
+three outcomes run against real Postgres and inside an isolated n8n in
+`scripts/test-database.js`.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to

@@ -13,7 +13,7 @@ const load = f=>JSON.parse(fs.readFileSync(path.join(root,`n8n/workflows/${f}.js
 const node = (f,n)=>load(f).nodes.find(x=>x.name===n).parameters;
 const literal = x => x == null ? 'NULL' : typeof x==='boolean' ? String(x) : typeof x==='number' ? String(x) : escapeLiteral(String(x));
 const sql = (query,values)=>query.replace(/\$(\d+)\b/g,(_,i)=>literal(values[Number(i)-1]));
-const params = (p,json,refs={},env={})=>new Function('$json','$','$env',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env);
+const params = (p,json,refs={},env={},prev='Descargar PDF')=>new Function('$json','$','$env','$prevNode',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env,{name:prev});
 const env = {LLM_BASE_URL:'http://mock',LLM_MODEL:'test-model'};
 let client, server, tmp, webProcess;
 (async()=>{
@@ -21,7 +21,7 @@ let client, server, tmp, webProcess;
  const port = Number(docker(['port',container,'5432/tcp']).trim().split(':').at(-1));
  for(let i=0;i<60;i++) {try {client=new Client({host:'127.0.0.1',port,user:'postgres',password:'test',database:'congreso_watch'});await client.connect();break;}catch{await new Promise(r=>setTimeout(r,500));}}
  const run=async(q,v=[])=>client.query(sql(q,v));
- const workflow=async(f,n,json,refs={},e=env)=>{const p=node(f,n);return run(p.query,params(p,json,refs,e));};
+ const workflow=async(f,n,json,refs={},e=env,prev)=>{const p=node(f,n);return run(p.query,params(p,json,refs,e,prev));};
  // Both initial application and complete replay, including the web role script.
  const migrations=fs.readdirSync(path.join(root,'db/migrations')).sort();
  for(let replay=0;replay<2;replay++) for(const m of migrations) {
@@ -106,6 +106,30 @@ let client, server, tmp, webProcess;
  await run("UPDATE documents SET file_url='https://third-file' WHERE id=$1",[doc.id]);
  assert.equal((await run('SELECT count(*)::int n FROM bills WHERE body_id=$1',[body])).rows[0].n,0);
  console.log('chunk completeness, revision invalidation, stale jobs, summary reuse and bill cleanup passed');
+ // CW-45/46: what a wf-extract failure does depends on the node that raised it.
+ const failing=await insert('failure-routing');
+ const lease=async(attempts=1)=>{await run("DELETE FROM provider_state");await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=$2,status='new',error_message=NULL WHERE id=$1",[failing.id,attempts]);};
+ const fail=(prev,code,message)=>workflow('wf-extract','Registrar fallo',{error:{httpCode:String(code),message}},{'Reclamar documento':failing},env,prev);
+ const failure=async()=>(await run("SELECT attempts,status,locked_by,extract(epoch FROM now()-locked_at)::int/60 AS lease_age_min,provider_cooling_down('llm') AS paused FROM documents WHERE id=$1",[failing.id])).rows[0];
+ await lease();await fail('Descargar PDF',503,'Service Unavailable');
+ assert.deepEqual(await failure(),{attempts:1,status:'new',locked_by:'wf-extract',lease_age_min:0,paused:false});
+ await lease();await fail('OCR sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
+ assert.deepEqual(await failure(),{attempts:0,status:'new',locked_by:'wf-extract',lease_age_min:15,paused:false});
+ await lease(3);await fail('OCR sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
+ assert.deepEqual(await failure(),{attempts:2,status:'new',locked_by:'wf-extract',lease_age_min:15,paused:false});
+ await lease(3);await fail('OCR sidecar',503,'Service Unavailable');
+ assert.deepEqual(await failure(),{attempts:3,status:'failed',locked_by:null,lease_age_min:null,paused:false});
+ await lease();await fail('Clasificar título económico',429,'rate limit');
+ assert.deepEqual(await failure(),{attempts:0,status:'new',locked_by:null,lease_age_min:null,paused:true});
+ // A deferred row is not claimable until its shortened lease runs out.
+ await lease();await fail('OCR sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
+ // Rolled back: the claim takes up to ten rows, and the other fixtures must stay unclaimed.
+ const claims=async()=>{await run('BEGIN');try{return (await run(node('wf-extract','Reclamar documento').query,['llm'])).rows.some(r=>r.id===failing.id);}finally{await run('ROLLBACK');}};
+ assert.equal(await claims(),false);
+ await run("UPDATE documents SET locked_at=now()-interval '21 minutes' WHERE id=$1",[failing.id]);
+ assert.equal(await claims(),true);
+ await run("DELETE FROM provider_state");await run('DELETE FROM documents WHERE id=$1',[failing.id]);
+ console.log('extract failure routing passed');
  // Videos: multiple recordings share the session, irrespective of arrival order.
  const identity=new Function(fs.readFileSync(path.join(root,'n8n/code/session-identity.js'),'utf8')+'\nreturn sessionIdentity;')();
  const video=async(external,title='Plenaria 24 de septiembre de 2026')=>{
@@ -171,7 +195,7 @@ let client, server, tmp, webProcess;
  }
  await global.congresoPool.end();
  console.log('UUID lookups, mixed feeds, video search, multiple recordings, session sources, duplicate resolution and cursor-independent counts passed');
- if(process.argv.includes('--n8n')) await isolatedN8n(run,port,body);
+ if(process.argv.includes('--n8n')) {await isolatedN8n(run,port,body);await isolatedExtract(run,body);}
  // Verify the explicit reset preserves schema, roles, history, bodies and another DB.
  await run('CREATE DATABASE n8n');
  const separate=new Client({host:'127.0.0.1',port,user:'postgres',password:'test',database:'n8n'});await separate.connect();
@@ -239,4 +263,68 @@ async function isolatedN8n(run,port,body) {
  assert.equal(calls,1,'full resume only consolidates');
  assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'summarized');
  console.log('isolated n8n: complete, missing-chunk rejection, partial retry and full resume passed with mocked provider');
+}
+
+// A one-page PDF whose only content is `text`, with a correct xref so pdf.js reads it.
+function pdf(text) {
+ const lines=(text.match(/.{1,80}/g)||[]).map(l=>`(${l.replace(/[()\\]/g,'')}) Tj T*`).join('\n');
+ const stream=`BT /F1 9 Tf 11 TL 30 800 Td\n${lines}\nET`;
+ const objects=['<< /Type /Catalog /Pages 2 0 R >>','<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+  '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>',
+  `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}\nendstream`,'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'];
+ let out='%PDF-1.4\n';const offsets=[];
+ objects.forEach((o,i)=>{offsets.push(Buffer.byteLength(out));out+=`${i+1} 0 obj\n${o}\nendobj\n`;});
+ const xref=Buffer.byteLength(out);
+ out+=`xref\n0 ${objects.length+1}\n0000000000 65535 f \n${offsets.map(o=>String(o).padStart(10,'0')+' 00000 n \n').join('')}`;
+ return Buffer.from(out+`trailer\n<< /Size ${objects.length+1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`);
+}
+
+// CW-45/46 inside the real n8n: three claimed documents fail at three different nodes in
+// one execution, and only the classifier's 429 may open the LLM pause. This is the check
+// that $prevNode names the failing node when nine branches share one Registrar fallo.
+async function isolatedExtract(run,body) {
+ await new Promise(r=>server.close(r));
+ const hits={};
+ server=http.createServer((req,res)=>{req.resume();req.on('end',()=>{
+  hits[req.url]=(hits[req.url]||0)+1;
+  if(req.url==='/gone.pdf'){res.statusCode=503;res.end('Service Unavailable');return;}
+  if(req.url==='/scanned.pdf'){res.setHeader('Content-Type','application/pdf');res.end(pdf('Hoja escaneada'));return;}
+  if(req.url==='/text.pdf'){res.setHeader('Content-Type','application/pdf');res.end(pdf('El texto de esta convocatoria es suficientemente largo para no requerir OCR. '.repeat(12)));return;}
+  if(req.url==='/pdf-text'){res.statusCode=429;res.setHeader('Retry-After','60');res.setHeader('Content-Type','application/json');res.end(JSON.stringify({detail:'Extractor is saturated (2/2 ocr jobs)'}));return;}
+  if(req.url==='/chat/completions'){res.statusCode=429;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({error:{message:'Rate limit reached'}}));return;}
+  res.statusCode=404;res.end();
+ });});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));const mock=`http://127.0.0.1:${server.address().port}`;
+ await run('DELETE FROM provider_state');
+ const doc=async(id,title,file)=>(await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title) VALUES($1,'n8n-extract',$2,'https://source',$3,$4) RETURNING id,source_revision",[body,id,mock+file,title])).rows[0];
+ const gone=await doc('gone','Acta 1 de 2026','/gone.pdf');
+ const scanned=await doc('scanned','Acta 2 de 2026','/scanned.pdf');
+ const unknown=await doc('unknown','Convocatoria a rueda de prensa','/text.pdf');
+ const ids=[gone,scanned,unknown].map(d=>`'${d.id}'::uuid`).join(',');
+ const wf=load('wf-extract');wf.id='cw-isolated-extract';wf.name='Congreso isolated extract regression';wf.active=false;
+ const trigger=wf.nodes.find(n=>n.type==='n8n-nodes-base.scheduleTrigger');trigger.type='n8n-nodes-base.manualTrigger';trigger.typeVersion=1;trigger.parameters={};
+ for(const n of wf.nodes) if(n.type==='n8n-nodes-base.postgres') n.credentials={postgres:{id:'cw-test-pg',name:'Disposable Postgres'}};
+ const claim=wf.nodes.find(n=>n.name==='Reclamar documento');
+ assert(claim.parameters.query.includes("WHERE status = 'new'"));
+ claim.parameters.query=claim.parameters.query.replace("WHERE status = 'new'",`WHERE id IN (${ids}) AND status = 'new'`);
+ fs.writeFileSync(path.join(tmp,'extract.json'),JSON.stringify(wf));
+ const base=['run','--rm','--network','host','--user',`${process.getuid()}:${process.getgid()}`,'-v',`${tmp}:/work`,'-e','N8N_USER_FOLDER=/work','-e','N8N_ENCRYPTION_KEY=isolated-regression-encryption-key','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_BLOCK_ENV_ACCESS_IN_NODE=false','-e','N8N_RUNNERS_ENABLED=false','-e','NODE_FUNCTION_ALLOW_BUILTIN=crypto',
+  '-e',`LLM_BASE_URL=${mock}`,'-e','LLM_MODEL=test-model','-e',`EXTRACTOR_URL=${mock}`,'-e','EXTRACTOR_API_KEY=isolated','-e','APP_USER_AGENT=CongresoWatch/test','-e','OCR_TEXT_THRESHOLD=500','n8nio/n8n:2.38.7'];
+ const command=async args=>new Promise((resolve,reject)=>{const child=spawn('docker',[...base,...args]);let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);child.on('exit',code=>{fs.writeFileSync(path.join(tmp,`extract-${args[0].replace(':','-')}.log`),log);if(code)reject(new Error(log.slice(-5000)));else resolve(log);});});
+ await command(['import:workflow','--input=/work/extract.json']);
+ let output='';try{output=await command(['execute','--id=cw-isolated-extract','--rawOutput']);}catch(e){output=e.message;}
+ const row=async d=>(await run("SELECT attempts,status::text,locked_by,round(extract(epoch FROM now()-locked_at)/60)::int AS lease_age_min,error_message FROM documents WHERE id=$1",[d.id])).rows[0];
+ const context=JSON.stringify({hits,gone:await row(gone),scanned:await row(scanned),unknown:await row(unknown),output:output.slice(-3000)});
+ // Every path was actually exercised, so each outcome below is the real node's doing.
+ assert(hits['/gone.pdf']>=1&&hits['/scanned.pdf']>=1&&hits['/text.pdf']>=1&&hits['/pdf-text']>=1&&hits['/chat/completions']>=1,context);
+ const {error_message:goneError,...goneState}=await row(gone);
+ assert.deepEqual(goneState,{attempts:1,status:'new',locked_by:'wf-extract',lease_age_min:0},context);
+ assert.match(goneError||'',/503/,context);
+ const {error_message:_s,...scannedState}=await row(scanned);
+ assert.deepEqual(scannedState,{attempts:0,status:'new',locked_by:'wf-extract',lease_age_min:15},context);
+ const {error_message:_u,...unknownState}=await row(unknown);
+ assert.deepEqual(unknownState,{attempts:0,status:'new',locked_by:null,lease_age_min:null},context);
+ assert.equal((await run("SELECT provider_cooling_down('llm') AS p")).rows[0].p,true,context);
+ await run('DELETE FROM provider_state');await run(`DELETE FROM documents WHERE id IN (${ids})`);
+ console.log('isolated n8n extract: download 503 charged, OCR saturation deferred, only the classifier 429 paused the LLM');
 }
