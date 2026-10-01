@@ -58,3 +58,30 @@ def test_transcript_requests_two_tracks_and_returns_the_orig_one(monkeypatch) ->
 def test_regional_track_beats_other_languages() -> None:
     files = [Path("media.en.vtt"), Path("media.es-419.vtt")]
     assert main._caption_preference(files, "es")[0].name == "media.es-419.vtt"
+
+
+def test_forced_whisper_never_attempts_captions(monkeypatch) -> None:
+    monkeypatch.setenv("EXTRACTOR_API_KEY", KEY)
+    monkeypatch.setenv("ALLOWED_DOWNLOAD_HOSTS", "youtube.com")
+    calls = []
+
+    async def fake_run(*args, timeout=900):
+        assert "--skip-download" not in args
+        assert "--write-subs" not in args
+        calls.append(args)
+        directory = Path(args[args.index("--output") + 1]).parent
+        (directory / "media.wav").write_bytes(b"mock audio")
+        return "", ""
+
+    async def fake_transcribe(path, language):
+        return "transcripción forzada"
+
+    monkeypatch.setattr(main, "_run", fake_run)
+    monkeypatch.setattr(main, "_transcribe_audio", fake_transcribe)
+    with TestClient(main.app) as client:
+        response = client.post("/transcript", json={
+            "url": "https://www.youtube.com/watch?v=abc", "force_whisper": True,
+        }, headers={"x-api-key": KEY})
+    assert response.status_code == 200, response.text
+    assert response.json()["source"] == "whisper"
+    assert len(calls) == 1

@@ -365,24 +365,24 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
             os.getenv("APP_USER_AGENT", "CongresoWatch/0.1"),
         )
 
-        await _run(
-            *common,
-            "--skip-download",
-            "--write-subs",
-            "--write-auto-subs",
-            "--sub-format",
-            "vtt",
-            "--sub-langs",
-            # `-orig` and the plain track, ranked explicitly below, plus regional variants
-            # (`es-419`) as a last resort: a video captioned only regionally would
-            # otherwise fall through to Whisper, which costs far more than a second file.
-            f"{payload.language}-orig,{payload.language},{payload.language}-.*",
-            "--output",
-            output_template,
-            url,
-            timeout=180,
-        )
         if not payload.force_whisper:
+            await _run(
+                *common,
+                "--skip-download",
+                "--write-subs",
+                "--write-auto-subs",
+                "--sub-format",
+                "vtt",
+                "--sub-langs",
+                # `-orig` and the plain track, ranked explicitly below, plus regional variants
+                # (`es-419`) as a last resort: a video captioned only regionally would
+                # otherwise fall through to Whisper, which costs far more than a second file.
+                f"{payload.language}-orig,{payload.language},{payload.language}-.*",
+                "--output",
+                output_template,
+                url,
+                timeout=180,
+            )
             caption_files = _caption_preference(list(directory.glob("*.vtt")), payload.language)
             for caption in caption_files:
                 text = parse_vtt(caption.read_text(encoding="utf-8", errors="replace"))
