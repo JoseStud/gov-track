@@ -13,7 +13,8 @@ const load = f=>JSON.parse(fs.readFileSync(path.join(root,`n8n/workflows/${f}.js
 const node = (f,n)=>load(f).nodes.find(x=>x.name===n).parameters;
 const literal = x => x == null ? 'NULL' : typeof x==='boolean' ? String(x) : typeof x==='number' ? String(x) : escapeLiteral(String(x));
 const sql = (query,values)=>query.replace(/\$(\d+)\b/g,(_,i)=>literal(values[Number(i)-1]));
-const params = (p,json,refs={},env={},prev='Descargar PDF')=>new Function('$json','$','$env','$prevNode',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env,{name:prev});
+// exec is the n8n execution id: leases are '<workflow>:<execution id>' (CW-47).
+const params = (p,json,refs={},env={},prev='Descargar PDF',exec='regression')=>new Function('$json','$','$env','$prevNode','$execution',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env,{name:prev},{id:exec});
 const env = {LLM_BASE_URL:'http://mock',LLM_MODEL:'test-model'};
 let client, server, tmp, webProcess;
 (async()=>{
@@ -21,7 +22,7 @@ let client, server, tmp, webProcess;
  const port = Number(docker(['port',container,'5432/tcp']).trim().split(':').at(-1));
  for(let i=0;i<60;i++) {try {client=new Client({host:'127.0.0.1',port,user:'postgres',password:'test',database:'congreso_watch'});await client.connect();break;}catch{await new Promise(r=>setTimeout(r,500));}}
  const run=async(q,v=[])=>client.query(sql(q,v));
- const workflow=async(f,n,json,refs={},e=env,prev)=>{const p=node(f,n);return run(p.query,params(p,json,refs,e,prev));};
+ const workflow=async(f,n,json,refs={},e=env,prev,exec)=>{const p=node(f,n);return run(p.query,params(p,json,refs,e,prev,exec));};
  // Both initial application and complete replay, including the web role script.
  const migrations=fs.readdirSync(path.join(root,'db/migrations')).sort();
  for(let replay=0;replay<2;replay++) for(const m of migrations) {
@@ -37,10 +38,10 @@ let client, server, tmp, webProcess;
  const insert=async(source='a',b=body)=> (await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title,modified_at,metadata) VALUES($1,'test',$2,'https://source','https://file','Agenda','2026-09-01','{\"internal\":true}') RETURNING *",[b,source])).rows[0];
  let doc=await insert();
  const extract=async(d,hash='bytes')=>workflow('wf-extract','Guardar extracción',{id:d.id,source_revision:d.source_revision,sha256:hash,text:'Proyecto de Ley 1 de 2026 primer debate',doc_type:'agenda'}, {},env);
- await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
  await extract(doc);
  // Completeness prevents both reduce and final save; successful checkpoints survive.
- await run("UPDATE documents SET locked_by='wf-summarize',locked_at=now() WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-summarize:regression',locked_at=now() WHERE id=$1",[doc.id]);
  const base={subject_type:'document',subject_id:doc.id,input_sha256:'bytes',model:'test-model',source_revision:1,chunk_total:2,title:'Agenda',truncated:false,chars_total:15000,chars_covered:15000};
  const checkpoint=async(i,total=2)=>workflow('wf-summarize','Guardar fragmento',{...base,chunk_index:i,chunk_total:total,partial:{tl_dr:'partial'},token_count:1});
  const final={...base,tl_dr:'complete',bullets:[],entities:{},token_count:2,metadata:{truncated:false,chars_total:15000,chars_covered:15000}};
@@ -59,7 +60,7 @@ let client, server, tmp, webProcess;
  // Bill/session evidence, then an older event: latest stage is preserved.
  const derive = json=>new Function('$json',node('wf-bills','Derivar identidad y etapa').jsCode)(json).json;
  const bills=async(d,date,stage='primer debate',sessionDate='2026-09-24')=>{
-  await run("UPDATE documents SET locked_by='wf-bills',locked_at=now() WHERE id=$1",[d.id]);
+  await run("UPDATE documents SET locked_by='wf-bills:regression',locked_at=now() WHERE id=$1",[d.id]);
   return workflow('wf-bills','Guardar proyectos y sesión',{...d,doc_type:'agenda',bills:[{numero:'PL-001-2026',titulo:'Por el cual se prueba una ley',stage,event_date:date}],session_date:sessionDate,corporation:'plenaria'});
  };
  await bills(doc,'2026-09-24','segundo debate');
@@ -78,7 +79,7 @@ let client, server, tmp, webProcess;
  await run("UPDATE documents SET modified_at='2026-09-03' WHERE id=$1",[doc.id]);
  revised=(await run('SELECT * FROM documents WHERE id=$1',[doc.id])).rows[0];
  assert.equal((await run('SELECT agenda_document_id FROM sessions')).rows[0].agenda_document_id,null);
- await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
  await extract(doc,'stale');
  assert.equal((await run('SELECT sha256 FROM documents WHERE id=$1',[doc.id])).rows[0].sha256,null);
  await workflow('wf-extract','Registrar fallo',{error:{message:'stale'}},{'Reclamar documento':doc});
@@ -89,12 +90,12 @@ let client, server, tmp, webProcess;
  assert.equal((await run('SELECT estado FROM bills WHERE body_id=$1',[body])).rows[0].estado,'primer debate');
  await workflow('wf-bills','Registrar fallo',{error:{message:'stale bill failure'}},{'Reclamar documento resumido':doc});
  assert.equal((await run('SELECT error_message FROM documents WHERE id=$1',[doc.id])).rows[0].error_message,null);
- await run("UPDATE documents SET locked_by='wf-summarize',locked_at=now() WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-summarize:regression',locked_at=now() WHERE id=$1",[doc.id]);
  await workflow('wf-summarize','Registrar fallo',{error:{message:'stale summary failure'}},{'Cargar fragmentos previos':base});
  const protectedLease=(await run('SELECT locked_by,error_message FROM documents WHERE id=$1',[doc.id])).rows[0];
- assert.deepEqual(protectedLease,{locked_by:'wf-summarize',error_message:null});
+ assert.deepEqual(protectedLease,{locked_by:'wf-summarize:regression',error_message:null});
  // Restore extraction lease, re-extract unchanged bytes: existing summary is reused.
- await run("UPDATE documents SET locked_by='wf-extract',locked_at=now() WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now() WHERE id=$1",[doc.id]);
  await extract(revised);
  assert.equal((await run('SELECT status FROM documents WHERE id=$1',[doc.id])).rows[0].status,'summarized');
  const revision=revised.source_revision;
@@ -108,15 +109,15 @@ let client, server, tmp, webProcess;
  console.log('chunk completeness, revision invalidation, stale jobs, summary reuse and bill cleanup passed');
  // CW-45/46: what a wf-extract failure does depends on the node that raised it.
  const failing=await insert('failure-routing');
- const lease=async(attempts=1)=>{await run("DELETE FROM provider_state");await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=$2,status='new',error_message=NULL WHERE id=$1",[failing.id,attempts]);};
+ const lease=async(attempts=1)=>{await run("DELETE FROM provider_state");await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now(),attempts=$2,status='new',error_message=NULL WHERE id=$1",[failing.id,attempts]);};
  const fail=(prev,code,message)=>workflow('wf-extract','Registrar fallo',{error:{httpCode:String(code),message}},{'Reclamar documento':failing},env,prev);
  const failure=async()=>(await run("SELECT attempts,status,locked_by,extract(epoch FROM now()-locked_at)::int/60 AS lease_age_min,provider_cooling_down('llm') AS paused FROM documents WHERE id=$1",[failing.id])).rows[0];
  await lease();await fail('Descargar PDF',503,'Service Unavailable');
- assert.deepEqual(await failure(),{attempts:1,status:'new',locked_by:'wf-extract',lease_age_min:0,paused:false});
+ assert.deepEqual(await failure(),{attempts:1,status:'new',locked_by:'wf-extract:regression',lease_age_min:0,paused:false});
  await lease();await fail('OCR sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
- assert.deepEqual(await failure(),{attempts:0,status:'new',locked_by:'wf-extract',lease_age_min:15,paused:false});
+ assert.deepEqual(await failure(),{attempts:0,status:'new',locked_by:'wf-extract:regression',lease_age_min:15,paused:false});
  await lease(3);await fail('OCR sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
- assert.deepEqual(await failure(),{attempts:2,status:'new',locked_by:'wf-extract',lease_age_min:15,paused:false});
+ assert.deepEqual(await failure(),{attempts:2,status:'new',locked_by:'wf-extract:regression',lease_age_min:15,paused:false});
  await lease(3);await fail('OCR sidecar',503,'Service Unavailable');
  assert.deepEqual(await failure(),{attempts:3,status:'failed',locked_by:null,lease_age_min:null,paused:false});
  await lease();await fail('Clasificar título económico',429,'rate limit');
@@ -130,13 +131,63 @@ let client, server, tmp, webProcess;
  assert.equal(await claims(),true);
  await run("DELETE FROM provider_state");await run('DELETE FROM documents WHERE id=$1',[failing.id]);
  console.log('extract failure routing passed');
+ // CW-47: a run whose lease was taken over cannot save, fail, checkpoint or write bills on
+ // the new holder's lease, and the holder's own writes still land.
+ const contested=await insert('contested-lease');
+ const leaseOf=async(table,id)=>(await run(`SELECT locked_by FROM ${table} WHERE id=$1`,[id])).rows[0].locked_by;
+ await run("UPDATE documents SET locked_by='wf-extract:new-run',locked_at=now(),attempts=2 WHERE id=$1",[contested.id]);
+ const extracted={id:contested.id,source_revision:contested.source_revision,sha256:'stale-bytes',text:'texto',doc_type:'agenda'};
+ await workflow('wf-extract','Guardar extracción',extracted,{},env,undefined,'old-run');
+ await workflow('wf-extract','Registrar fallo',{error:{message:'stale run failed'}},{'Reclamar documento':contested},env,'Descargar PDF','old-run');
+ assert.deepEqual((await run('SELECT locked_by,sha256,status::text,attempts,error_message FROM documents WHERE id=$1',[contested.id])).rows[0],
+  {locked_by:'wf-extract:new-run',sha256:null,status:'new',attempts:2,error_message:null});
+ await workflow('wf-extract','Guardar extracción',{...extracted,sha256:'holder-bytes'},{},env,undefined,'new-run');
+ assert.deepEqual((await run('SELECT locked_by,sha256,status::text FROM documents WHERE id=$1',[contested.id])).rows[0],{locked_by:null,sha256:'holder-bytes',status:'extracted'});
+ await run("UPDATE documents SET locked_by='wf-summarize:new-run',locked_at=now() WHERE id=$1",[contested.id]);
+ const chunk={subject_type:'document',subject_id:contested.id,input_sha256:'holder-bytes',model:'test-model',source_revision:contested.source_revision,chunk_index:1,chunk_total:1,title:'Agenda',partial:{tl_dr:'p'},token_count:1,truncated:false,chars_total:5,chars_covered:5};
+ await assert.rejects(()=>workflow('wf-summarize','Guardar fragmento',chunk,{},env,undefined,'old-run'),/Stale/);
+ await workflow('wf-summarize','Guardar fragmento',chunk,{},env,undefined,'new-run');
+ await run('DELETE FROM summary_chunks WHERE subject_id=$1',[contested.id]);
+ await run("UPDATE documents SET locked_by='wf-bills:new-run',locked_at=now() WHERE id=$1",[contested.id]);
+ const billRun=exec=>workflow('wf-bills','Guardar proyectos y sesión',{...contested,doc_type:'agenda',bills:[{numero:'PL-047-2026',titulo:'Por el cual se prueba un lease',stage:'radicado',event_date:'2026-09-30'}],session_date:'2026-09-30',corporation:'plenaria'},{},env,undefined,exec);
+ await billRun('old-run');
+ assert.equal((await run("SELECT count(*)::int n FROM bills WHERE numero='PL-047-2026'")).rows[0].n,0);
+ assert.equal(await leaseOf('documents',contested.id),'wf-bills:new-run');
+ await billRun('new-run');
+ assert.equal((await run("SELECT count(*)::int n FROM bills WHERE numero='PL-047-2026'")).rows[0].n,1);
+ assert.equal(await leaseOf('documents',contested.id),null);
+ // Sweeps expire both lease forms for their own workflow, and nothing else.
+ const sweep=node('wf-extract','Recuperar leases vencidos').query;
+ for(const [lease,age,swept] of [['wf-extract','21 minutes',true],['wf-extract:9','21 minutes',true],['wf-extract:9','1 minute',false],['wf-bills:9','21 minutes',false]]) {
+  await run("UPDATE documents SET locked_by=$2,locked_at=now()-$3::interval WHERE id=$1",[contested.id,lease,age]);
+  await run(sweep);
+  assert.equal(await leaseOf('documents',contested.id),swept?null:lease,`${lease} ${age}`);
+ }
+ await run('DELETE FROM bill_events WHERE document_id=$1',[contested.id]);await run("DELETE FROM bills WHERE numero='PL-047-2026'");
+ await run('DELETE FROM sessions WHERE session_date=$1::date AND agenda_document_id=$2',['2026-09-30',contested.id]);
+ await run('DELETE FROM documents WHERE id=$1',[contested.id]);
+ console.log('per-run leases: stale save, failure, checkpoint and bills rejected; holder writes land; sweeps by workflow');
  // Videos: multiple recordings share the session, irrespective of arrival order.
  const identity=new Function(fs.readFileSync(path.join(root,'n8n/code/session-identity.js'),'utf8')+'\nreturn sessionIdentity;')();
  const video=async(external,title='Plenaria 24 de septiembre de 2026')=>{
-  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url) VALUES($1,'youtube',$2,$3,'https://youtube.com/watch?v=mock') RETURNING *",[body,external,title])).rows[0];
+  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,locked_by,locked_at) VALUES($1,'youtube',$2,$3,'https://youtube.com/watch?v=mock','wf-ingest-video:regression',now()) RETURNING *",[body,external,title])).rows[0];
   await workflow('wf-ingest-video','Guardar transcripción',{...identity(title),body_id:body,title,text:'presupuesto educación',source:'captions'}, {'Reclamar videos pendientes':v});return v;
  };
  const v1=await video('v1');const v2=await video('v2');const ambiguous=await video('ambiguous','Sesión sin fecha');
+ {
+  const title='Plenaria 30 de septiembre de 2026';
+  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,locked_by,locked_at) VALUES($1,'youtube','contested',$2,'https://youtube.com/watch?v=mock','wf-ingest-video:new-run',now()) RETURNING *",[body,title])).rows[0];
+  const save=exec=>workflow('wf-ingest-video','Guardar transcripción',{...identity(title),body_id:body,title,text:'transcripcion',source:'captions'},{'Reclamar videos pendientes':v},env,undefined,exec);
+  const fail=exec=>workflow('wf-ingest-video','Registrar fallo',{error:{message:'stale'}},{'Reclamar videos pendientes':v},env,undefined,exec);
+  const sessions=async()=>(await run("SELECT count(*)::int n FROM sessions WHERE session_date='2026-09-30'")).rows[0].n;
+  await save('old-run');await fail('old-run');
+  assert.deepEqual((await run('SELECT locked_by,transcript,error_message FROM videos WHERE id=$1',[v.id])).rows[0],{locked_by:'wf-ingest-video:new-run',transcript:null,error_message:null});
+  assert.equal(await sessions(),0);
+  await save('new-run');
+  assert.deepEqual((await run('SELECT locked_by,transcript FROM videos WHERE id=$1',[v.id])).rows[0],{locked_by:null,transcript:'transcripcion'});
+  assert.equal(await sessions(),1);
+  await run('DELETE FROM videos WHERE id=$1',[v.id]);await run("DELETE FROM sessions WHERE session_date='2026-09-30'");
+ }
  const vids=(await run('SELECT id,session_id FROM videos')).rows;
  assert.equal(vids.find(v=>v.id===v1.id).session_id,vids.find(v=>v.id===v2.id).session_id);
  assert.equal(vids.find(v=>v.id===ambiguous.id).session_id,null);
@@ -318,10 +369,12 @@ async function isolatedExtract(run,body) {
  // Every path was actually exercised, so each outcome below is the real node's doing.
  assert(hits['/gone.pdf']>=1&&hits['/scanned.pdf']>=1&&hits['/text.pdf']>=1&&hits['/pdf-text']>=1&&hits['/chat/completions']>=1,context);
  const {error_message:goneError,...goneState}=await row(gone);
- assert.deepEqual(goneState,{attempts:1,status:'new',locked_by:'wf-extract',lease_age_min:0},context);
+ assert.match(goneState.locked_by,/^wf-extract:\d+$/,context);delete goneState.locked_by;
+ assert.deepEqual(goneState,{attempts:1,status:'new',lease_age_min:0},context);
  assert.match(goneError||'',/503/,context);
  const {error_message:_s,...scannedState}=await row(scanned);
- assert.deepEqual(scannedState,{attempts:0,status:'new',locked_by:'wf-extract',lease_age_min:15},context);
+ assert.equal(scannedState.locked_by,(await row(gone)).locked_by,'one execution, one lease token');delete scannedState.locked_by;
+ assert.deepEqual(scannedState,{attempts:0,status:'new',lease_age_min:15},context);
  const {error_message:_u,...unknownState}=await row(unknown);
  assert.deepEqual(unknownState,{attempts:0,status:'new',locked_by:null,lease_age_min:null},context);
  assert.equal((await run("SELECT provider_cooling_down('llm') AS p")).rows[0].p,true,context);

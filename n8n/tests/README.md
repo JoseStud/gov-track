@@ -14,6 +14,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/bill-title.test.js
     node n8n/tests/timezone.test.js
     node n8n/tests/extract-failure-routing.test.js
+    node n8n/tests/lease-token.test.js
 
 All read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -118,6 +119,13 @@ query names a parameter by number, because the Postgres node substitutes those a
 comments included. Finally it checks that `OCR sidecar` has no `retryOnFail`. The same
 three outcomes run against real Postgres and inside an isolated n8n in
 `scripts/test-database.js`.
+
+**`lease-token.test.js`** covers CW-47. It walks every Postgres node in the four
+claim-based workflows that mentions `locked_by` or `lock_summary_subject`, and binds its
+parameters with `$execution.id = 4711`. Every lease the node writes or compares must be
+the parameter that evaluates to `<workflow>:4711`. No workflow-name literal may remain.
+Sweeps may match only their own workflow by prefix, and only expired leases. Each claim
+must stamp the token.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to

@@ -94,7 +94,7 @@ stateDiagram-v2
     failed --> extracted: retry from saved text
 ```
 
-`locked_at` and `locked_by` are processing leases, not lifecycle states. Claims expire operationally so abandoned work can be retried.
+`locked_at` and `locked_by` are processing leases, not lifecycle states. Claims expire operationally so abandoned work can be retried. `locked_by` is `<workflow>:<n8n execution id>` (for example `wf-extract:1842`), not just the workflow name, so a run whose lease expired and was reclaimed cannot write over the new holder's lease (migration 014, CW-47).
 
 ## Identity and deduplication
 

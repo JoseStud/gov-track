@@ -31,10 +31,11 @@ const sources = name => Object.entries(wf.connections)
 
 const fail = nodeIn('Registrar fallo');
 const CLAIM = { id: '6f1c2c1e-0000-4000-8000-000000000045', source_revision: 1 };
-// Bound parameters, in order: id, message, rate limited, provider key, revision, saturated.
-const bind = (prev, error, env = {}) => new Function('$json', '$', '$env', '$prevNode',
+// Bound parameters, in order: id, message, rate limited, provider key, revision, saturated,
+// lease token (CW-47).
+const bind = (prev, error, env = {}) => new Function('$json', '$', '$env', '$prevNode', '$execution',
   `return (${fail.parameters.options.queryReplacement.slice(3, -2)});`)(
-  { error }, () => ({ item: { json: CLAIM } }), env, { name: prev });
+  { error }, () => ({ item: { json: CLAIM } }), env, { name: prev }, { id: '4711' });
 const outcome = (prev, error) => {
   const p = bind(prev, error);
   return p[2] ? 'rate-limited' : p[5] ? 'saturated' : 'failure';
@@ -80,7 +81,8 @@ check('OCR timeout -> failure', outcome(OCR, { message: 'timeout of 900000ms exc
 console.log('\n== the other bound parameters are unchanged');
 {
   const p = bind(CLASSIFIER, http(429, 'slow down'));
-  check('six parameters', p.length === 6, p.length);
+  check('seven parameters', p.length === 7, p.length);
+  check('lease token last', p[6] === 'wf-extract:4711', p[6]);
   check('id from the claim', p[0] === CLAIM.id, p[0]);
   check('message carried', p[1] === 'slow down', p[1]);
   check('provider key stays at index 3', p[3] === 'llm', p[3]);
@@ -99,7 +101,7 @@ console.log('\n== the query');
   check('no comment names a parameter by number', comments.every(l => !/\$\d/.test(l)),
         comments.filter(l => /\$\d/.test(l)).join(' | '));
   const used = new Set([...q.replace(/--[^\n]*/g, '').matchAll(/\$(\d+)/g)].map(m => Number(m[1])));
-  check('uses all six parameters', [1, 2, 3, 4, 5, 6].every(i => used.has(i)), [...used].sort().join(','));
+  check('uses all seven parameters', [1, 2, 3, 4, 5, 6, 7].every(i => used.has(i)), [...used].sort().join(','));
   check('only the rate-limited flag opens the pause',
         /SELECT provider_rate_limited\(\$4, left\(\$2, 2000\)\) WHERE \$3::boolean;/.test(q));
 }

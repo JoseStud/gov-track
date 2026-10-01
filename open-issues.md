@@ -6,8 +6,8 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 18 critical · 6 structural · 4 security · 18 minor (46 total).
-**Status, 2026-10-01:** 40 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+**Summary of counts:** 18 critical · 7 structural · 4 security · 18 minor (47 total).
+**Status, 2026-10-01:** 41 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
 3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
 rolled out — see the last section.
 
@@ -75,6 +75,7 @@ severity *downward*.
   - [CW-45 — Any 429 or 503 during extraction pauses all LLM work](#cw-45--any-429-or-503-during-extraction-pauses-all-llm-work) ▸
   - [CW-46 — One OCR-heavy batch saturates the extractor](#cw-46--one-ocr-heavy-batch-saturates-the-extractor) ▸
 - [Structural](#structural)
+  - [CW-47 — Leases identify the workflow, not the run](#cw-47--leases-identify-the-workflow-not-the-run)
 - [Security](#security)
 - [Minor](#minor)
   - [CW-28 — No relevance filter on video](#cw-28--no-relevance-filter-on-video) ▸
@@ -1260,6 +1261,37 @@ lost identity costs one unrecorded message instead of an execution. And a
 `Recuperar leases vencidos` sweeper runs before each claim, recording any row still
 locked past its lease — which needs no paired-item data at all. That sweeper is what
 actually makes the wiki's claim true: *"leases make abandoned work retryable"*.
+
+### CW-47 — Leases identify the workflow, not the run
+
+**Severity:** structural · **Area:** `wf-extract`, `wf-bills`, `wf-summarize`, `wf-ingest-video` · **FIXED**
+
+Every claim stamped `locked_by` with the workflow's name, and every write matched on it.
+A run that outlived its lease looked exactly like the run that reclaimed the row. Its
+late success or failure landed on the new lease and released it, and the new holder's
+result was then rejected because the row was no longer locked. The source-revision
+guard did not help, because both runs had the same revision. A worst-case `wf-extract` run
+(download retries, a 900 s OCR call, classifier retries) is around 24 minutes against a
+20-minute lease. `wf-ingest-video` was worse: `Guardar transcripción` and its
+`Registrar fallo` did not check the lease at all.
+
+**Fix.** Claims write `'<workflow>:' + $execution.id`, and every write in the four
+workflows matches that exact value, including `Guardar transcripción`, its session
+insert and the video `Registrar fallo`. Migration `014_per_run_leases.sql` gives
+`lock_summary_subject` the lease as an argument, so summary checkpoints follow the same
+rule. The sweeps match `split_part(locked_by, ':', 1)`, which also covers leases left in
+the old form. The stale run's work is discarded: it was already counted against the row
+when its lease expired.
+
+Verified by `n8n/tests/lease-token.test.js`, which fails 37 checks against the previous
+workflows. `scripts/test-database.js` adds two checks:
+- **Against Postgres:** a stale run cannot save, fail, checkpoint or write bills, and
+  the holder's writes still land.
+- **In isolated n8n 2.38.7:** both real executions use their own `<workflow>:<id>` token.
+
+**Not changed.** The lease windows themselves (20, 30 and 40 minutes). A slow
+`wf-extract` run still loses its result once it passes 20 minutes. The difference is
+that the loss is now clean and goes to the stale run instead of the current one.
 
 ---
 

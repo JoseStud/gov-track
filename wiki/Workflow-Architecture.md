@@ -75,6 +75,8 @@ Regex classification recognizes orders of the day, actas, acuerdos, `P.A.`, pone
 
 The database is the queue. A processor selects an eligible record, assigns `locked_at` and `locked_by`, and then performs external work. Claims older than the configured operational window are eligible again; an operator can release a specific claim without deleting the record.
 
+A claim stamps `locked_by` with `<workflow>:` plus the n8n execution id, and every later write for that row (success, failure, summary checkpoint) matches that exact value. A run that outlives its lease therefore has its late writes rejected instead of releasing the lease of the run that reclaimed the row. Each workflow's expired-lease sweep matches on the part before the colon. One consequence: retrying a failed execution from the n8n UI starts a new execution id, so its writes are rejected on rows the original run claimed. Let the lease expire and the next scheduled run reclaim them instead.
+
 This is an at-least-once execution model. Correctness comes from unique constraints and upserts, not from assuming a workflow executes exactly once.
 
 ## Summarization
