@@ -4,9 +4,45 @@ Architectural review of Congreso Watch, 2026-09-20. Findings from a full read of
 schema, the extractor sidecar, all seven n8n workflows, the web layer, and the wiki.
 
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
-evidence that produced it and a concrete fix. Nothing here has been applied.
+evidence that produced it and a concrete fix.
 
-**Summary of counts:** 11 critical · 4 structural · 4 security · 12 minor.
+**Summary of counts:** 16 critical · 6 structural · 4 security · 18 minor (44 total).
+**Status, 2026-10-01:** 38 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
+rolled out — see the last section.
+
+**Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
+`fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
+what was verified, and what deliberately was not. Addressed there:
+CW-01, CW-02, CW-05, CW-06, CW-13, CW-24, CW-25, CW-31, CW-32, CW-33, CW-34, CW-35,
+CW-36, CW-37, CW-38, CW-39, CW-40, CW-41, CW-42, CW-43. Everything else
+in this document is still open. Two caveats carried over from that work: no change
+inside an n8n workflow has been executed, because n8n runs outside this Compose
+project; and CW-21 was left alone on purpose, because changing the model string
+re-summarizes the whole archive.
+
+**Second remediation pass, 2026-09-26**, same branch. Addressed: CW-03 (disclosure
+only — the chunk ceiling is unchanged and is really 183,000 chars, because chunks
+overlap), CW-04, CW-07, CW-09 (extractor tests now ship in a `test` image stage),
+CW-10 (the repo has been under git since the first pass), CW-11 (`scripts/migrate.sh` /
+`make migrate`), CW-12, CW-13 (container limits and loopback port), CW-14, CW-15, CW-16,
+CW-17, CW-18, CW-19, CW-20, CW-22, CW-26, CW-27 (cursor, alarm and gap detection; the
+weekly yt-dlp reconciliation is **not** built), CW-28, CW-29, CW-30 (explicit track
+preference; both tracks are still downloaded when YouTube serves both) and CW-44.
+**Still open:** CW-08, CW-21 (deliberately — it is a budget decision), CW-23, and the
+unfinished halves of CW-09, CW-27 and CW-30 noted above. Workflow changes were verified by
+node tests over the shipped node code and by running their SQL in rolled-back transactions
+against the live Postgres; none were executed inside n8n. New operator settings:
+`EXTRACTOR_API_KEY` is now required (32+ chars), `WEB_DB_PASSWORD`, and
+`YOUTUBE_CHANNEL_CONGRESO`.
+
+**Found while remediating.** CW-32, CW-33 and CW-34 were discovered by reading how the
+model steps handle their own output.
+
+**Found by running the workflows, 2026-09-20.** All seven were imported into n8n 2.38.7
+against the live Postgres and extractor and executed individually. CW-35 through CW-39
+came out of that, and all five are **▸ Measured**: they were observed, not inferred.
+CW-35 and CW-36 each mean a workflow has never been able to complete even once.
 
 **Empirical validation, 2026-09-20.** CW-02, CW-03 and CW-13 were re-tested against the
 running stack and live YouTube sources; CW-24 through CW-31 were discovered by that
@@ -31,6 +67,11 @@ severity *downward*.
   - [CW-25 — Aborted transcriptions orphan uncancellable threads](#cw-25--aborted-transcriptions-orphan-uncancellable-threads) ▸
   - [CW-26 — Channel→body attribution is impossible as designed](#cw-26--channelbody-attribution-is-impossible-as-designed) ▸
   - [CW-27 — Video ingest has no cursor, so outages lose videos permanently](#cw-27--video-ingest-has-no-cursor-so-outages-lose-videos-permanently)
+  - [CW-33 — The title classifier fails closed, deleting documents silently](#cw-33--the-title-classifier-fails-closed-deleting-documents-silently)
+  - [CW-35 — Cold-start ingestion cannot complete, and retries forever](#cw-35--cold-start-ingestion-cannot-complete-and-retries-forever) ▸
+  - [CW-36 — The video RSS parser has never worked](#cw-36--the-video-rss-parser-has-never-worked) ▸
+  - [CW-40 — A provider rate limit permanently fails good documents](#cw-40--a-provider-rate-limit-permanently-fails-good-documents) ▸
+  - [CW-43 — Summaries are attributed to a model that may not have written them](#cw-43--summaries-are-attributed-to-a-model-that-may-not-have-written-them) ▸
 - [Structural](#structural)
 - [Security](#security)
 - [Minor](#minor)
@@ -38,6 +79,12 @@ severity *downward*.
   - [CW-29 — The Asamblea de Bolívar channel is empty](#cw-29--the-asamblea-de-bolívar-channel-is-empty) ▸
   - [CW-30 — Every caption track is downloaded twice](#cw-30--every-caption-track-is-downloaded-twice) ▸
   - [CW-31 — No way to force or redo a transcription](#cw-31--no-way-to-force-or-redo-a-transcription)
+  - [CW-32 — `stop_reason` is never checked, and the error message misdirects](#cw-32--stop_reason-is-never-checked-and-the-error-message-misdirects)
+  - [CW-34 — A reduce-step failure discards every paid map call](#cw-34--a-reduce-step-failure-discards-every-paid-map-call)
+  - [CW-39 — Video ingest has no throttle and trips YouTube bot detection](#cw-39--video-ingest-has-no-throttle-and-trips-youtube-bot-detection) ▸
+  - [CW-41 — The provider switch is all-or-nothing, which is the wrong granularity](#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity) ▸
+  - [CW-42 — The pipeline was welded to one vendor's API shape](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape) ▸
+  - [CW-44 — An empty claim still produces an error item](#cw-44--an-empty-claim-still-produces-an-error-item) ▸
 - [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
 - [Appendix B — What is working well](#appendix-b--what-is-working-well)
 - [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
@@ -96,6 +143,12 @@ outline:
 ---
 
 ### CW-02 — Videos get exactly one transcription attempt, ever
+
+**Status: FIXED.** An earlier revision of this document listed CW-02 among the addressed
+issues when only `retryOnFail` had been added — that did nothing about the structural
+problem below, and the claim was wrong. Transcription is now driven by a claim on
+`videos` with a lease, an attempt counter and a terminal state, so a video that fails
+today is retried tomorrow. Verified by draining a 45-video backlog across three runs.
 
 **Severity:** critical · **Area:** `n8n/workflows/wf-ingest-video.json`
 
@@ -728,6 +781,228 @@ yt-dlp --flat-playlist --playlist-end 200 --print "%(id)s|%(title)s" \
 
 ---
 
+### CW-33 — The title classifier fails closed, deleting documents silently
+
+**Severity:** critical · **Area:** `wf-extract` → `Aplicar clasificación`
+
+```js
+const docType = allowed.find(value => raw.includes(value)) || 'irrelevant';
+```
+
+`wf-summarize` claims with `d.doc_type <> 'irrelevant'`, and nothing ever revisits an
+irrelevant row. So every classifier failure — an empty response, a chatty preamble, a
+refusal, a retry budget exhausted — resolves to `irrelevant` and **removes the document
+from the archive permanently**, with no error, no retry and no way to find it again.
+
+This is the only defect in this document that destroys content rather than costing
+money or time. It is also the only one the failure path in
+[CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline) cannot catch, because nothing
+fails: the node returns a valid label and the row proceeds happily to a state that
+excludes it forever.
+
+Two further problems in the same line:
+
+- `raw` is lowercased but never unaccented. `resolución` does not contain `resolucion`,
+  so the accented spelling — the one a Spanish-language model actually returns — falls
+  into the black hole.
+- `find` + `includes` returns the *first array element* appearing anywhere in the
+  response. `"una agenda o acta"` classifies as `agenda`, because `agenda` is earlier in
+  the array, not because it matched better.
+
+**▸ Measured.** The real node code, run against nine plausible model responses:
+
+| Model returns | Before | After |
+|---|---|---|
+| `acta` | `acta` | `acta` |
+| `resolución` | **`irrelevant`** | `resolucion` |
+| `Resolución.` | **`irrelevant`** | `resolucion` |
+| `una agenda o acta` | **`agenda`** | retry (2 labels) |
+| `` (empty) | **`irrelevant`** | retry (0 labels) |
+| `Lo siento, no puedo clasificar esto.` | **`irrelevant`** | retry (0 labels) |
+| `La etiqueta es: ponencia` | `ponencia` | `ponencia` |
+| `irrelevant` | `irrelevant` | `irrelevant` |
+| truncated at `max_tokens` | **`irrelevant`** | retry (truncation) |
+
+Five of nine silently dropped the document. The accent case is not hypothetical: the
+prompt lists unaccented labels, but nothing constrains the model to echo them, and the
+node had no system prompt at all.
+
+**Two more paths default into the same hole**, both also fixed:
+
+- `Guardar extracción`'s parameters end with `$json.doc_type || 'irrelevant'`.
+- `d.doc_type <> 'irrelevant'` evaluates to `NULL` — and therefore excludes — for any
+  document whose `doc_type` is `NULL`. `IS DISTINCT FROM` is what `web/lib/db.ts`
+  already uses for the same test.
+
+**Fix.** Applied: accent-stripped whole-token matching, exactly one label required,
+anything else throws into `Registrar fallo` so the lease retries it. `irrelevant` now
+means the model said irrelevant, never that the model failed.
+
+---
+
+### CW-35 — Cold-start ingestion cannot complete, and retries forever
+
+**Severity:** critical · **Area:** `wf-ingest-wp`, `db/migrations/001_init.sql` · **FIXED**
+
+**▸ Measured.** `source_cursors.last_seen_at` defaults to the epoch, so the first run of
+`wf-ingest-wp` against a fresh database asks the Cámara for every PDF published since
+1970:
+
+```
+GET /wp-json/wp/v2/media?mime_type=application/pdf&after=1970-01-01T00:00:00.000Z
+    &orderby=date&order=asc&per_page=100
+x-wp-total: 8673        x-wp-totalpages: 87
+```
+
+The node paginates all 87 pages at the configured 1.1-second interval. Observed twice —
+once through n8n, once by walking the pages directly — the site fails partway:
+
+```
+page 10 ok (24s) · page 20 ok (49s) · page 30 ok (74s)
+FIRST FAILURE at page 39 -> HTTP 500 after 98s and 39 requests
+```
+
+The response body is a WordPress fatal-error page: *"Ha habido un error crítico en esta
+web."* Individual pages fetched in isolation return 200 — it is the sustained crawl that
+breaks it.
+
+**Consequence.** The execution dies. Nothing partial is committed, so `last_seen_at`
+stays at 1970, `last_success_at` and `last_error` stay `NULL`, and **zero documents are
+ingested**. The next hourly run repeats exactly the same doomed crawl. A fresh
+deployment never ingests anything, and the operator sees no error anywhere.
+
+Confirmed directly after the failed run:
+
+| | |
+|---|---|
+| `last_seen_at` | `1970-01-01 00:00:00+00` |
+| `last_success_at` | `NULL` |
+| `last_error` | `NULL` |
+| `count(*) FROM documents` | `0` |
+
+Seeding the cursor to 14 days ago and re-running succeeded immediately: 99 documents
+across three bodies, all three cursors advanced. So the pipeline works — it just cannot
+start.
+
+This also violates the politeness property the wiki treats as a correctness
+requirement: the cold start is a full-archive crawl of a government server, repeated
+every hour, forever.
+
+**Fix.** Applied, in three parts, and verified against a wiped database.
+
+1. `004_bounded_cold_start.sql` defaults `last_seen_at` to `now() - interval '30 days'`
+   and moves any existing epoch cursor that has never succeeded into the same window.
+2. The feed is now filtered on `modified_after` and ordered by `modified`, the same axis
+   the cursor advances on. That also closes
+   [CW-05](#cw-05--wordpress-cursor-mixes-date-and-modified-skipping-documents): the old
+   query filtered on `date` while advancing by `modified_gmt`, and a page cap would have
+   turned that mismatch into large permanent gaps.
+3. A per-run page cap (`WP_MAX_PAGES_PER_RUN`, default 10) bounds any single execution.
+   Because the cursor resumes exactly where the run stopped, a capped run is one slice
+   of an incremental catch-up rather than a lost run — which is also what makes a
+   deliberate backfill safe: move a cursor back by hand and it walks forward a slice an
+   hour, isolated from live polling exactly as the architecture intends.
+
+**▸ Measured, on a wiped database and volume.** Cold start now completes in **12
+seconds**, ingests **192 documents** across three bodies, and advances all three
+cursors. A second run is a confirmed no-op. For the Cámara the first window is 143 items
+over 2 pages, against 8,673 over 87 before.
+
+The ingest workflows also record failures now, which is the reason this defect went
+unnoticed: a failed cold start was indistinguishable from an ingest that found nothing.
+
+---
+
+### CW-36 — The video RSS parser has never worked
+
+**Severity:** critical · **Area:** `wf-ingest-video` → `Interpretar entradas RSS`
+
+**▸ Measured.** The node runs in `runOnceForEachItem` mode and returns an *array*:
+
+```js
+return entries.map(match => { ... }).filter(item => item.json.external_id);
+```
+
+In that mode a Code node must return a single `{json: {...}}`. n8n reads the array
+itself as the item and fails:
+
+```
+A 'json' property isn't an object [item 0]
+In the returned data, every key named 'json' must point to an object.
+```
+
+One RSS document contains many `<entry>` elements, so this is inherently a one-to-many
+transform and belongs in `runOnceForAllItems`. As written the node cannot succeed on
+any input, which means **no video has ever been ingested by this workflow**. It fails on
+the first feed, before any database write.
+
+That makes the video findings downstream of it — [CW-02](#cw-02--videos-get-exactly-one-transcription-attempt-ever),
+[CW-24](#cw-24--the-whisper-fallback-is-broken-in-the-shipped-image),
+[CW-26](#cw-26--channelbody-attribution-is-impossible-as-designed),
+[CW-27](#cw-27--video-ingest-has-no-cursor-so-outages-lose-videos-permanently) — latent
+rather than active: nothing reached them.
+
+**Fix.** Applied: mode changed to `runOnceForAllItems`, iterating input items and
+resolving the feed config through `itemMatching()`, since the HTTP node replaces the
+item json with `{ rss }`. After the fix, 45 videos were ingested across three channels
+on the first run. The Asamblea de Bolívar channel returned 0, confirming
+[CW-29](#cw-29--the-asamblea-de-bolívar-channel-is-empty).
+
+---
+
+### CW-40 — A provider rate limit permanently fails good documents
+
+**Severity:** critical · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **FIXED**
+
+**▸ Measured.** A model-provider 429 is a statement about the account, not about the row
+being processed. The pipeline treated it as the latter. `retryOnFail` retried three
+times five seconds apart — entirely inside the provider's rate-limit window — and then
+the error output consumed one of the row's three attempts. Three rate-limit events, and
+a perfectly good document is marked `failed` forever.
+
+Rate limits arrive in bursts, so three in a row is the ordinary case rather than bad
+luck. Observed live: a batch of classifier calls hit a provider quota and **every
+document in the batch lost an attempt to it**, none of them for any reason to do with
+the document.
+
+There was also no backoff of any kind. Each tick claimed a fresh batch and sent it at a
+provider that had already said no, which is the same impoliteness
+[CW-39](#cw-39--video-ingest-has-no-throttle-and-trips-youtube-bot-detection) describes
+for YouTube, aimed at a metered API.
+
+**Fix.** Applied as `005_model_backoff.sql` plus workflow changes, in three parts:
+
+1. **A rate limit no longer costs an attempt.** `Registrar fallo` classifies the error —
+   HTTP 429/529/503, or a body matching rate-limit/quota/overloaded — and hands back the
+   attempt taken at claim time, releasing the lease so the row is retried normally.
+   Non-rate-limit failures are unchanged and still go terminal at three.
+2. **The backoff is account-wide, because the limit is.** `model_provider_state` is a
+   shared circuit breaker: each consecutive rate-limit event doubles `cooldown_until`
+   (1 → 2 → 4 … capped at 30 minutes), and every claim query in the three model-calling
+   workflows is gated on `NOT model_cooling_down()`. While the breaker is open the
+   pipeline idles instead of hammering.
+3. **A successful model call clears it.** With one correction found in testing: the
+   first version cleared the breaker in `Guardar extracción`, which also runs for the
+   many documents typed by regex that never call the model at all. The regex path was
+   therefore cancelling a cooldown the classifier had just opened. The reset is now
+   conditional on the item having actually gone through the classifier.
+
+Verified end to end against a provider returning real 429s:
+
+| | |
+|---|---|
+| Documents failed by a rate limit | 7, then 8 on a second run |
+| Attempts consumed by those failures | **0 of 15** |
+| Breaker after 7 consecutive events | open, backoff capped at 30 minutes |
+| Documents claimed while the breaker was open | **0** |
+| Non-rate-limit failure at `attempts = 3` | still goes terminal |
+
+The cooldown is surfaced on the homepage next to the backlog, so an operator can tell
+"the queue is not moving" apart from "the queue is not moving because the provider is
+throttling us".
+
+---
+
 ## Structural
 
 ### CW-08 — Business logic is trapped in JSON string literals
@@ -887,6 +1162,61 @@ migrations (CW-01 columns, CW-04 column, CW-07 trigger).
 
 Keep `001_init.sql` as-is for fresh volumes (the Docker entrypoint depends on it), and
 have the runner record `001` as applied when it finds the schema already present.
+
+---
+
+### CW-37 — n8n blocks `$env` by default, and the README does not say so
+
+**Severity:** structural · **Area:** `n8n/README.md`
+
+**▸ Measured.** Every workflow reads `$env` — `APP_USER_AGENT`, `EXTRACTOR_URL`,
+`ANTHROPIC_API_KEY`, the channel ids. Recent n8n blocks `$env` inside expressions by
+default, so on a clean install following the README exactly, all seven fail at the first
+node that touches it:
+
+```
+access to env vars denied
+ExpressionError: access to env vars denied
+```
+
+Nothing in `n8n/README.md` mentions `N8N_BLOCK_ENV_ACCESS_IN_NODE`. The documented setup
+procedure cannot work.
+
+**Fix.** Applied: `N8N_BLOCK_ENV_ACCESS_IN_NODE=false` added to the required environment
+block in `n8n/README.md`, with a note about the CLI task-broker port collision when
+running `n8n execute` alongside a live instance.
+
+---
+
+### CW-38 — Error items from Postgres nodes carry no paired-item data
+
+**Severity:** structural · **Area:** all failure handlers
+
+**▸ Measured.** This constrains how any failure path in n8n can be written, so it is
+worth stating separately from the handlers themselves. When a Postgres node fails with
+`onError: continueErrorOutput`, the item it emits on the error branch contains only:
+
+```
+keys on the item json: ['error', 'message']
+pairedItem present: False
+```
+
+No identity, and no paired-item link back to the claim. So `$('Reclamar documento').item`
+— the natural way to ask "which row was this?" — throws, and the failure handler becomes
+the thing that fails:
+
+```
+Paired item data for item from node 'Guardar extracción' is unavailable.
+```
+
+HTTP nodes do not have this problem: a failing `Clasificar título económico` correctly
+attributed its 401 to the right seven rows.
+
+**Fix.** Applied, in two parts. Handlers degrade to `NULL` rather than throwing, so a
+lost identity costs one unrecorded message instead of an execution. And a
+`Recuperar leases vencidos` sweeper runs before each claim, recording any row still
+locked past its lease — which needs no paired-item data at all. That sweeper is what
+actually makes the wiki's claim true: *"leases make abandoned work retryable"*.
 
 ---
 
@@ -1374,6 +1704,301 @@ disclosed for documents.
 
 ---
 
+### CW-32 — `stop_reason` is never checked, and the error message misdirects
+
+**Severity:** minor · **Area:** `wf-summarize`, `wf-digest`, `wf-extract`
+
+`stop_reason` appears nowhere in any workflow. Four nodes ask for JSON under a token
+ceiling and parse the result with a bare `JSON.parse`:
+
+| Node | `max_tokens` |
+|---|---|
+| `wf-summarize` → `Resumir fragmento` | 1400 |
+| `wf-summarize` → `Consolidar resumen` | 1800 |
+| `wf-digest` → `Redactar digest` | 900 |
+| `wf-extract` → `Clasificar título económico` | 40 |
+
+When the model hits the ceiling the JSON is truncated and `JSON.parse` throws
+`Claude devolvió JSON inválido`. Under [CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline)
+the row then retries forever, and no retry can help: the model did not produce bad JSON,
+it ran out of budget, and it will run out again identically at temperature 0.
+
+The diagnostic is worse than the defect. The error logs `raw.slice(0, 200)` — the
+**first** 200 characters — and a truncated JSON object is always perfectly well-formed
+at the head. The operator sees valid JSON inside an "invalid JSON" error and has no
+indication that length is the problem.
+
+**Severity note.** Minor rather than critical because the consequence is bounded once
+CW-01's attempt counter exists, and because **how often this actually fires is
+unmeasured**. It is listed at all because when it does fire it is a poison pill whose
+error message points away from the cause.
+
+**Fix.** Applied: `stop_reason === 'max_tokens'` is now its own failure class with its
+own message, and parse failures log the tail rather than the head. The cheap way to
+learn the real frequency is to record `stop_reason` for a week and count.
+
+---
+
+### CW-34 — A reduce-step failure discards every paid map call
+
+**Severity:** minor · **Area:** `wf-summarize`
+
+`summaries` holds one row per subject, written only after the reduce step succeeds. The
+per-chunk summaries live in n8n execution memory and nowhere else. A failure at chunk 16
+of 16 — or at the consolidation call that follows — discards all sixteen paid calls, and
+the retry pays for every one of them again.
+
+Bounded at three attempts once [CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline)
+lands, which is why this is minor rather than critical; before that fix it was unbounded,
+because the same document was reclaimed every 30 minutes forever.
+
+**Fix.** Applied as migration `003_summary_chunks.sql`: each partial is checkpointed the
+moment it validates, keyed on `(subject_type, subject_id, input_sha256, model,
+chunk_index)`. `Crear fragmentos` skips indices already stored, so a retry resumes rather
+than restarts, and a `¿Fragmento pendiente?` branch skips the map stage entirely when
+every chunk is already checkpointed. The checkpoint is dropped once the consolidated
+summary is saved. Keying on the input hash and the model means a content change or a
+model change correctly invalidates it — the same invariant `summaries` already uses.
+
+---
+
+### CW-39 — Video ingest has no throttle and trips YouTube bot detection
+
+**Severity:** minor · **Area:** `wf-ingest-video` · **FIXED**
+
+**▸ Measured.** The workflow calls `/transcript` once per new video with no delay
+between calls. A single run over 45 videos was enough to get this IP blocked:
+
+```
+WARNING: [youtube] Unable to download webpage: HTTP Error 429: Too Many Requests
+ERROR:   [youtube] Sign in to confirm you're not a bot. Use --cookies-from-browser ...
+```
+
+Every subsequent transcript request failed, including ones that had succeeded minutes
+earlier on the same video. `wiki/Quality-Attributes.md` mandates "a request interval of
+roughly one second or more" for government servers, but nothing throttles YouTube, which
+is the more aggressive of the two about automation.
+
+This also bounds [Appendix C](#appendix-c--empirical-validation-2026-09-20)'s 96.7%
+caption hit rate more tightly than that appendix did: the figure holds for paced,
+one-off requests, not for a batch run, and a datacenter IP will hit this sooner.
+
+**Fix.** Applied. Fixing it properly required fixing
+[CW-02](#cw-02--videos-get-exactly-one-transcription-attempt-ever) first: transcription
+was driven by the insert's `RETURNING`, so capping a batch would have left every
+remaining video without a transcript forever. Transcription is now a claim, like every
+other processing stage.
+
+- **Capped** at 5 videos per execution, claimed from `videos` rather than taken from the
+  insert, so the remainder simply drains on later runs.
+- **Paced** at one request every 3 seconds via the HTTP node's batching option — which
+  is exactly what n8n's own error message had been suggesting all along.
+- **Backed off**, sharing the provider breaker from
+  [CW-40](#cw-40--a-provider-rate-limit-permanently-fails-good-documents) under the
+  `youtube` key (migration `006_provider_state.sql` generalises it beyond model
+  providers). A 429 or bot check hands the attempt back and opens the breaker; the claim
+  is gated on `NOT provider_cooling_down('youtube')`.
+- `maxTries` on the transcript call dropped from 3 to 2, since hammering a throttled
+  host is the problem rather than the cure.
+
+**▸ Measured.** Three consecutive runs over the same 45-video backlog:
+
+| Run | Transcribed | Errors | YouTube failures |
+|---|---|---|---|
+| 1 | 5 | 0 | 0 |
+| 2 | 10 | 0 | 0 |
+| 3 | 15 | 0 | 0 |
+
+Fifteen paced requests where 45 in a burst had previously earned an IP-wide bot check.
+Runs 2 and 3 transcribing videos ingested in run 1 is the part that was impossible
+before.
+
+Rate-limit detection was checked against the real error bodies captured when this was
+first observed — a genuine 429 plus bot check is detected, while an upcoming live
+stream, "no audio", "no transcript" and a sidecar timeout correctly are not, so those
+still consume an attempt and go terminal.
+
+One incidental observation: the longest transcript pulled in these runs was **172,010
+characters**, against the 192,000-character ceiling in
+[CW-03](#cw-03--long-documents-are-silently-truncated-at-192k-chars). That is closer to
+the cap than anything in Appendix C saw, and narrows the margin that finding rested on.
+
+---
+
+### CW-41 — The provider switch is all-or-nothing, which is the wrong granularity
+
+**Severity:** minor · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **FIXED**
+
+The four model calls now switch provider together on `LLM_BASE_URL` (see
+[CW-42](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape)). That is the right
+default, but measurement says the two call sites want different providers.
+
+**▸ Measured**, Gemma 4 26B-A4B q4_0 under koboldcpp on this machine (Ryzen 5 5600G,
+RX 6600 8 GB):
+
+| Call site | Prompt size | Result |
+|---|---|---|
+| `Clasificar título económico` | ~60 tokens | **10/10 correct**, 2.1s avg |
+| `Resumir fragmento` | 4,185 tokens | **321s**, and still hit the token ceiling |
+
+The classifier is the high-volume call and it runs free, unmetered and correctly on
+hardware that is already sitting there — including the accented `resolución` case from
+[CW-33](#cw-33--the-title-classifier-fails-closed-deleting-documents-silently). The
+summariser is 2.7x over the 120s `options.timeout` these nodes ship with, on a chunk that
+is not unusually large. Splitting them is worth real money on a free tier with a daily
+token cap; today it requires hand-editing three nodes to a second base URL.
+
+**Fix.** Applied. `LLM_CLASSIFIER_BASE_URL` / `LLM_CLASSIFIER_API_KEY` override
+`LLM_BASE_URL` / `LLM_API_KEY` for the classifier alone, falling back to them when unset.
+
+Two details matter more than the variables:
+
+- **`LLM_CLASSIFIER_MODEL` stops falling back to `LLM_MODEL`** once a distinct endpoint is
+  configured. A fallback would send one vendor's model name to another vendor — harmless
+  on koboldcpp, a 404 on Cerebras. Absent, it throws a named error instead.
+- **The breaker key follows the endpoint.** A distinct classifier endpoint keys on
+  `llm-classifier` (migration `008_classifier_provider_key.sql`); the same endpoint keys
+  on `llm` as before, leaving that row idle. The key is now a bound query parameter rather
+  than a literal, so the three call sites in `wf-extract` derive it from the environment.
+  Sharing one row would have meant a hosted daily cap pausing a local classifier that has
+  no cap, and a local engine falling over pausing hosted summarisation — a working half
+  stopped by the broken half, in both directions.
+
+**▸ Verified** in n8n 2.38.7 with the classifier pointed at local koboldcpp and
+`LLM_BASE_URL` pointed at a stub that recorded every request and answered 429:
+
+| Check | Result |
+|---|---|
+| `wf-extract` classifies via the local endpoint | `doc_type = irrelevant`, `finish_reason=stop` |
+| Requests the classifier sent to the hosted stub | **0** |
+| Hosted breaker open → does extraction still run? | yes, classified normally |
+| Hosted breaker open → does summarisation stop? | yes, 0 claimed of 3 ready |
+| Stub's 429s open which row? | `llm` only; `llm-classifier` stayed at 0 failures |
+| Attempts burned by those 429s | **0** (CW-40 hand-back intact) |
+| Classifier breaker open → `wf-extract` claims | **0**, document left `new` at 0 attempts |
+
+`n8n/tests/provider-split.test.js` covers the key-selection matrix, including the
+same-URL-twice case that must *not* split.
+
+**Two hazards found while measuring, both already handled in the parsers:**
+
+- At koboldcpp's default prefill batch size, the first 4,181-token prompt **wedged the
+  GPU**: `radv/amdgpu: The CS has been cancelled because the context is lost` /
+  `ggml_vulkan: device lost on Vulkan0`. The kernel recovered the ring, but the Vulkan
+  context was gone for the life of the process. `--blasbatchsize 256` avoided it. The
+  small classifier prompts never triggered it.
+- **A wedged engine answers HTTP 200**, with `finish_reason=error` and an empty body — no
+  error status, nothing for a retry policy or the breaker to react to. Every subsequent
+  request answers the same way until the process restarts. The parsers now name that case
+  explicitly; before, it surfaced as "JSON invalido", which reads like a prompt problem
+  and invites exactly the wrong fix.
+
+---
+
+### CW-42 — The pipeline was welded to one vendor's API shape
+
+**Severity:** minor · **Area:** `wf-extract`, `wf-summarize`, `wf-digest` · **FIXED**
+
+All four model calls hardcoded `https://api.anthropic.com/v1/messages`, the `x-api-key` /
+`anthropic-version` header pair, the `system`-as-top-level-field request shape, and
+`content[0].text` / `stop_reason` on the way back. Changing providers meant editing eight
+places and getting all eight consistent, with nothing to catch a mismatch.
+
+This is not a portability nicety. It is what made the free-tier exhaustion during the
+CW-40 work unrecoverable in the moment: there was no way to fail over to another provider
+without editing the workflows.
+
+**Fix.** Applied. One variable decides:
+
+- `LLM_BASE_URL` **empty** → Anthropic, byte-identical to before.
+- `LLM_BASE_URL` **set** → OpenAI `chat/completions` against Groq, Cerebras, a local
+  koboldcpp, or anything else that speaks that dialect, with `Bearer $LLM_API_KEY`.
+  `LLM_MODEL` becomes required and its absence throws a named error rather than sending a
+  request with no model.
+
+The prompt, `max_tokens` and `temperature` are identical on both paths — only the envelope
+differs. The parsers accept either response shape, treat `stop_reason=max_tokens` and
+`finish_reason=length` as the same truncation condition, and read token usage under either
+vendor's field names.
+
+Migration `007_llm_provider_key.sql` re-keys the breaker row from `anthropic` to `llm`,
+carrying any live cooldown across, because a row named after one vendor would have had to
+be renamed on every switch — and the old vendor's cooldown would have been silently
+inherited by the new one.
+
+**▸ Verified.** `wf-extract` ran end to end in n8n 2.38.7 against a local koboldcpp and
+classified a real document through the OpenAI path (`doc_type = irrelevant`, breaker
+untouched, attempts reset). The Anthropic branch cannot be exercised without a key, so it
+is covered instead by `n8n/tests/provider-request.test.js`, which evaluates the shipped
+expressions under both settings and asserts the two branches send the same prompt;
+`n8n/tests/provider-response.test.js` runs the four parsers against both response shapes
+and the degenerate ones. 23 parser assertions, 60 request assertions, all passing. These
+are the first automated tests over the workflow JSON.
+
+A free tier's daily cap is a 429, which the CW-40 breaker already absorbs: the pipeline
+pauses instead of failing a day's documents. That bounds the damage; it does not do the
+work.
+
+---
+
+### CW-43 — Summaries are attributed to a model that may not have written them
+
+**Severity:** critical · **Area:** `wf-summarize` · **FIXED**
+
+Found while verifying [CW-41](#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity).
+Three Postgres nodes bound the model identity as
+`$env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'` — a constant, independent of which provider
+actually did the work. Harmless while Anthropic was the only option; a correctness bug the
+moment `LLM_BASE_URL` became a switch.
+
+That string is not a label. It is part of two keys:
+
+- `summaries` is claimed against `NOT EXISTS (... s.model = $1 ...)`, so a Llama-written
+  summary recorded as `claude-sonnet-4-5` would suppress re-summarisation under Anthropic
+  forever, and the archive would credit a model that never saw the document.
+- `summary_chunks` is unique on `(subject_type, subject_id, input_sha256, model,
+  chunk_index)`. With a constant model, switching providers mid-document lets partial
+  chunks written by one model be picked up and consolidated by another — silently, since
+  the checkpoint's whole invariant is that a model change invalidates it. That invariant
+  is what [CW-34](#cw-34--a-reduce-step-failure-discards-every-paid-map-call)'s resume
+  rests on.
+
+**Fix.** Applied. The three bindings resolve the same way the request body does:
+`$env.LLM_BASE_URL ? $env.LLM_MODEL : ($env.ANTHROPIC_MODEL || 'claude-sonnet-4-5')`. The
+downstream nodes were already carrying the value forward as `$json.model` rather than
+re-deriving it, and `n8n/tests/summary-model-identity.test.js` now asserts they keep doing
+so — a second derivation is exactly how the two could drift apart.
+
+Note this does **not** trigger [CW-21](#cw-21--outdated-model-identifier-as-the-default-in-three-places)'s
+re-summarisation cost for anyone staying on Anthropic: the recorded string only changes
+if the provider actually changes, in which case re-summarising is the correct outcome.
+
+**▸ Verified.** With `LLM_MODEL=hosted-model-stub`, `Cargar fragmentos previos` reported
+`model='hosted-model-stub'`; before the fix the same run reported `claude-sonnet-4-5`.
+
+---
+
+### CW-44 — An empty claim still produces an error item
+
+**Severity:** minor · **Area:** all claim-based workflows · **OPEN**
+
+Observed on every idle `wf-extract` run. The Postgres node answers a zero-row
+`UPDATE ... RETURNING` with `{"success": true}` rather than no items at all, so the
+placeholder flows into `Descargar PDF`, which fails with `URL parameter must be a string,
+got undefined` and routes to `Registrar fallo`.
+
+The consequences are currently nil — `Registrar fallo` updates `WHERE id = $1::uuid` with
+a null id and matches nothing, and the message does not match the rate-limit patterns, so
+no breaker opens. But "nothing to do" is the normal state of a scheduled pipeline, and it
+should not be indistinguishable from a failure in the execution log. It also means a real
+first-node failure has to be picked out of a stream of routine ones.
+
+**Fix.** Guard the claim outputs with an IF on a real identifier (`$json.id` present)
+before the work begins, in each of the claim-based workflows. Not attempted here: it
+touches every workflow's topology, and nothing currently depends on it being wrong.
+
+---
+
 ## Appendix A — Failure-path patch
 
 Concrete remediation for [CW-01](#cw-01--no-failure-path-anywhere-in-the-pipeline) and
@@ -1760,3 +2385,30 @@ docker compose up -d --build
 
 Note that rebuilding also restores the CW-24 breakage until `requests` is added to
 `requirements.txt`.
+
+## October 1 review fixes — implementation complete, rollout blocked
+
+The seven findings in the preproduction reset plan are addressed in code:
+complete checkpoint sets gate consolidation and final persistence; bill stages use local
+occurrence evidence and scheduled agenda wording; migration 013 adds source revisions,
+atomic invalidation and evidence cleanup, with revision guards on success/failure writes;
+bill pages use UUIDs; videos appear in activity/search/detail and link to sessions by explicit
+identity; sessions render existing source summaries separately; forced Whisper bypasses
+caption downloads; source-panel counts aggregate documents independently of cursors.
+
+Verification: 20 extractor tests, 12 workflow test files, TypeScript, production build,
+disposable Postgres migration application/replay and integration regressions, and isolated
+n8n 2.38.7 complete/missing/partial-resume/full-resume runs with mocked model responses.
+The database regressions cover stale success/failure writes, unchanged-byte summary reuse,
+metadata preservation, derived bill/session cleanup, older events, equal numbers in separate
+bodies, video search, multiple recordings, both source arrival orders, ambiguous identities,
+canonical duplicate resolution and zero/one/multiple cursor counts. Production HTTP routes
+were checked for UUID lookup/404 behavior, video details, session source summaries, and
+video search. The explicit reset was tested in disposable Postgres and preserved the
+four bodies, roles, schema, migration history, and a separate n8n database.
+
+Live rollout has **not** occurred. The local n8n installation restart-loops on a root-owned,
+empty configuration mount and its configured database has no workflow tables. Existing
+workflow IDs/credentials cannot be recovered there. Archive data, seeded bodies, roles,
+migration history, and the separate n8n database remain untouched. Restore the intended
+n8n installation, then follow [the reset runbook](wiki/Preproduction-Reset.md).

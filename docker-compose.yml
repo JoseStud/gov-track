@@ -8,8 +8,12 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-congreso_watch}
       POSTGRES_USER: ${POSTGRES_USER:-congreso}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-congreso}
+      # Password for the read-only congreso_web role (012_web_readonly_role.sh).
+      WEB_DB_PASSWORD: ${WEB_DB_PASSWORD:-congreso_web}
+    # Loopback only: nothing outside the Compose network needs Postgres. The host publish
+    # exists for developer psql and the Socrata backfill (PUBLIC_DATABASE_URL).
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres-data:/var/lib/postgresql/data
       - ./db/migrations:/docker-entrypoint-initdb.d:ro
@@ -24,14 +28,30 @@ services:
       context: ./services/extractor
     restart: unless-stopped
     environment:
-      EXTRACTOR_API_KEY: ${EXTRACTOR_API_KEY:-change-me-too}
+      # Required, no default: the extractor refuses to boot on a missing, short (<32) or
+      # placeholder key. Generate one with `openssl rand -hex 32`.
+      EXTRACTOR_API_KEY: ${EXTRACTOR_API_KEY:?set EXTRACTOR_API_KEY in .env (openssl rand -hex 32)}
       APP_USER_AGENT: ${APP_USER_AGENT:-CongresoWatch/0.1}
       ALLOWED_DOWNLOAD_HOSTS: ${ALLOWED_DOWNLOAD_HOSTS:-camara.gov.co,secretariasenado.gov.co,asambleadebolivar.gov.co,concejodistritaldecartagena.gov.co,youtube.com,www.youtube.com,youtu.be,googlevideo.com}
       MAX_DOWNLOAD_MB: ${MAX_DOWNLOAD_MB:-100}
       OCR_TEXT_THRESHOLD: ${OCR_TEXT_THRESHOLD:-500}
       WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      EXTRACTOR_MAX_CONCURRENT_JOBS: ${EXTRACTOR_MAX_CONCURRENT_JOBS:-2}
+    # Loopback only: n8n reaches the extractor as http://extractor:8099 over the shared
+    # network. The host publish is for local curl checks, not for other machines.
     ports:
-      - "8099:8099"
+      - "127.0.0.1:8099:8099"
+    # A Whisper job was measured at ~3.9 cores and 1.36 GiB. The in-process limit (above)
+    # caps concurrent jobs; this caps the container, so a burst cannot starve Postgres and
+    # the web tier on the same host. 4 CPUs keeps one job at full speed and lets two share
+    # (still faster than realtime); 4 GiB fits two jobs plus the server with headroom.
+    # Raise both together with EXTRACTOR_MAX_CONCURRENT_JOBS. `cpus` may not exceed the
+    # host's core count, or the container will not start.
+    deploy:
+      resources:
+        limits:
+          cpus: "${EXTRACTOR_CPU_LIMIT:-4}"
+          memory: ${EXTRACTOR_MEMORY_LIMIT:-4g}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://localhost:8099/health"]
       interval: 10s
@@ -43,7 +63,8 @@ services:
       context: ./web
     restart: unless-stopped
     environment:
-      DATABASE_URL: ${DATABASE_URL:-postgresql://congreso:congreso@postgres:5432/congreso_watch}
+      # SELECT-only role (CW-14), not the owner. WEB_DB_PASSWORD must be URL-safe here.
+      DATABASE_URL: ${WEB_DATABASE_URL:-postgresql://congreso_web:${WEB_DB_PASSWORD:-congreso_web}@postgres:5432/${POSTGRES_DB:-congreso_watch}}
       NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
     ports:
       - "3000:3000"

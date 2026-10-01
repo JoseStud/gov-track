@@ -9,6 +9,7 @@ export type Body = {
 };
 
 export type Activity = {
+  kind: "document" | "video";
   id: string;
   body_slug: string;
   body_name: string;
@@ -17,11 +18,13 @@ export type Activity = {
   published_at: string | null;
   doc_type: string | null;
   source_url: string;
-  file_url: string;
+  file_url: string | null;
   ocr_used: boolean;
   tl_dr: string | null;
   bullets: unknown;
   entities: unknown;
+  /** summaries.metadata of the summary shown; see summaryCoverageNotice. */
+  summary_metadata: unknown;
 };
 
 export type Agenda = {
@@ -51,4 +54,13 @@ export type SourceStatus = {
   last_seen_at: string | null;
   last_error: string | null;
   new_count: number;
+};
+
+export type PipelineHealth = {
+  pending: number;
+  failed: number;
+  stuck: number;
+  oldest_pending_at: string | null;
+  cooldown_until: string | null;
+  cooldown_provider: string | null;
 };

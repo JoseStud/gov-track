@@ -1,0 +1,242 @@
+// Disposable database only. Exercises the exported SQL, not a rewritten approximation.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const {execFileSync,spawn} = require('node:child_process');
+const {Client,escapeLiteral} = require('../web/node_modules/pg');
+const http = require('node:http');
+const root = path.resolve(__dirname,'..');
+const container = `cw-regression-${process.pid}`;
+const docker = args => execFileSync('docker',args,{encoding:'utf8',maxBuffer:10*1024*1024});
+const load = f=>JSON.parse(fs.readFileSync(path.join(root,`n8n/workflows/${f}.json`),'utf8'));
+const node = (f,n)=>load(f).nodes.find(x=>x.name===n).parameters;
+const literal = x => x == null ? 'NULL' : typeof x==='boolean' ? String(x) : typeof x==='number' ? String(x) : escapeLiteral(String(x));
+const sql = (query,values)=>query.replace(/\$(\d+)\b/g,(_,i)=>literal(values[Number(i)-1]));
+const params = (p,json,refs={},env={})=>new Function('$json','$','$env',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env);
+const env = {LLM_BASE_URL:'http://mock',LLM_MODEL:'test-model'};
+let client, server, tmp, webProcess;
+(async()=>{
+ docker(['run','-d','--name',container,'-e','POSTGRES_PASSWORD=test','-e','POSTGRES_DB=congreso_watch','-p','127.0.0.1::5432','postgres:16-alpine']);
+ const port = Number(docker(['port',container,'5432/tcp']).trim().split(':').at(-1));
+ for(let i=0;i<60;i++) {try {client=new Client({host:'127.0.0.1',port,user:'postgres',password:'test',database:'congreso_watch'});await client.connect();break;}catch{await new Promise(r=>setTimeout(r,500));}}
+ const run=async(q,v=[])=>client.query(sql(q,v));
+ const workflow=async(f,n,json,refs={},e=env)=>{const p=node(f,n);return run(p.query,params(p,json,refs,e));};
+ // Both initial application and complete replay, including the web role script.
+ const migrations=fs.readdirSync(path.join(root,'db/migrations')).sort();
+ for(let replay=0;replay<2;replay++) for(const m of migrations) {
+  const content=fs.readFileSync(path.join(root,'db/migrations',m),'utf8');
+  if(m.endsWith('.sql')) execFileSync('docker',['exec','-i',container,'psql','-v','ON_ERROR_STOP=1','-U','postgres','-d','congreso_watch'],{input:content,stdio:['pipe','pipe','pipe']});
+  else execFileSync('docker',['exec','-i','-e','POSTGRES_USER=postgres','-e','POSTGRES_DB=congreso_watch','-e','WEB_DB_PASSWORD=testweb',container,'sh','-s'],{input:content,stdio:['pipe','pipe','pipe']});
+ }
+ await run('CREATE TABLE schema_migrations(version text PRIMARY KEY,applied_at timestamptz DEFAULT now())');
+ for(const m of migrations) await run('INSERT INTO schema_migrations(version) VALUES($1)',[m.replace(/\.(sql|sh)$/,'')]);
+ console.log('migration application and replay passed');
+ const body=(await run("SELECT id FROM bodies WHERE slug='camara'")).rows[0].id;
+ const senado=(await run("SELECT id FROM bodies WHERE slug='senado'")).rows[0].id;
+ const insert=async(source='a',b=body)=> (await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title,modified_at,metadata) VALUES($1,'test',$2,'https://source','https://file','Agenda','2026-09-01','{\"internal\":true}') RETURNING *",[b,source])).rows[0];
+ let doc=await insert();
+ const extract=async(d,hash='bytes')=>workflow('wf-extract','Guardar extracción',{id:d.id,source_revision:d.source_revision,sha256:hash,text:'Proyecto de Ley 1 de 2026 primer debate',doc_type:'agenda'}, {},env);
+ await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
+ await extract(doc);
+ // Completeness prevents both reduce and final save; successful checkpoints survive.
+ await run("UPDATE documents SET locked_by='wf-summarize',locked_at=now() WHERE id=$1",[doc.id]);
+ const base={subject_type:'document',subject_id:doc.id,input_sha256:'bytes',model:'test-model',source_revision:1,chunk_total:2,title:'Agenda',truncated:false,chars_total:15000,chars_covered:15000};
+ const checkpoint=async(i,total=2)=>workflow('wf-summarize','Guardar fragmento',{...base,chunk_index:i,chunk_total:total,partial:{tl_dr:'partial'},token_count:1});
+ const final={...base,tl_dr:'complete',bullets:[],entities:{},token_count:2,metadata:{truncated:false,chars_total:15000,chars_covered:15000}};
+ await checkpoint(1);
+ await assert.rejects(()=>workflow('wf-summarize','Reunir fragmentos',base),/Incomplete/);
+ await assert.rejects(()=>workflow('wf-summarize','Guardar resumen idempotente',final),/Incomplete/);
+ assert.equal((await run('SELECT count(*)::int AS n FROM summaries')).rows[0].n,0);
+ assert.equal((await run('SELECT count(*)::int AS n FROM summary_chunks')).rows[0].n,1);
+ await checkpoint(2,3);
+ await assert.rejects(()=>workflow('wf-summarize','Reunir fragmentos',base),/conflicting/);
+ await checkpoint(2);
+ await workflow('wf-summarize','Reunir fragmentos',base);
+ await workflow('wf-summarize','Guardar resumen idempotente',final);
+ assert.equal((await run('SELECT count(*)::int AS n FROM summary_chunks')).rows[0].n,0);
+ assert.equal((await run('SELECT status FROM documents WHERE id=$1',[doc.id])).rows[0].status,'summarized');
+ // Bill/session evidence, then an older event: latest stage is preserved.
+ const derive = json=>new Function('$json',node('wf-bills','Derivar identidad y etapa').jsCode)(json).json;
+ const bills=async(d,date,stage='primer debate',sessionDate='2026-09-24')=>{
+  await run("UPDATE documents SET locked_by='wf-bills',locked_at=now() WHERE id=$1",[d.id]);
+  return workflow('wf-bills','Guardar proyectos y sesión',{...d,doc_type:'agenda',bills:[{numero:'PL-001-2026',titulo:'Por el cual se prueba una ley',stage,event_date:date}],session_date:sessionDate,corporation:'plenaria'});
+ };
+ await bills(doc,'2026-09-24','segundo debate');
+ const old=await insert('old');await bills(old,'2026-09-01');
+ assert.equal((await run('SELECT estado FROM bills WHERE body_id=$1',[body])).rows[0].estado,'segundo debate');
+ // WordPress changed source invalidates all derived values, preserving internal metadata.
+ const ingest={body_id:body,source:'test',documents:[{source_id:'a',source_url:'https://source',file_url:'https://new-file',title:'Revised',modified_at:'2026-09-02',metadata:{wp_id:7}}],last_seen_at:'2026-09-02',last_seen_id:7};
+ await workflow('wf-ingest-wp','Guardar documentos y cursor',ingest);
+ let revised=(await run('SELECT * FROM documents WHERE id=$1',[doc.id])).rows[0];
+ assert.equal(revised.source_revision,2);assert.equal(revised.metadata.internal,true);assert.equal(revised.metadata.wp_id,7);
+ assert.equal(revised.sha256,null);assert.equal(revised.locked_by,null);
+ assert.equal((await run('SELECT count(*)::int n FROM bill_events WHERE document_id=$1',[doc.id])).rows[0].n,0);
+ assert.equal((await run('SELECT estado FROM bills WHERE body_id=$1',[body])).rows[0].estado,'primer debate');
+ // This session's agenda currently points to old; assign revised to test clearing it.
+ await run('UPDATE sessions SET agenda_document_id=$1',[doc.id]);
+ await run("UPDATE documents SET modified_at='2026-09-03' WHERE id=$1",[doc.id]);
+ revised=(await run('SELECT * FROM documents WHERE id=$1',[doc.id])).rows[0];
+ assert.equal((await run('SELECT agenda_document_id FROM sessions')).rows[0].agenda_document_id,null);
+ await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
+ await extract(doc,'stale');
+ assert.equal((await run('SELECT sha256 FROM documents WHERE id=$1',[doc.id])).rows[0].sha256,null);
+ await workflow('wf-extract','Registrar fallo',{error:{message:'stale'}},{'Reclamar documento':doc});
+ assert.equal((await run('SELECT error_message FROM documents WHERE id=$1',[doc.id])).rows[0].error_message,null);
+ await assert.rejects(()=>workflow('wf-summarize','Guardar fragmento',{...base,chunk_index:1,partial:{},token_count:0}),/Stale/);
+ await assert.rejects(()=>workflow('wf-summarize','Guardar resumen idempotente',final),/Stale/);
+ await bills(doc,'2026-10-01','stale');
+ assert.equal((await run('SELECT estado FROM bills WHERE body_id=$1',[body])).rows[0].estado,'primer debate');
+ await workflow('wf-bills','Registrar fallo',{error:{message:'stale bill failure'}},{'Reclamar documento resumido':doc});
+ assert.equal((await run('SELECT error_message FROM documents WHERE id=$1',[doc.id])).rows[0].error_message,null);
+ await run("UPDATE documents SET locked_by='wf-summarize',locked_at=now() WHERE id=$1",[doc.id]);
+ await workflow('wf-summarize','Registrar fallo',{error:{message:'stale summary failure'}},{'Cargar fragmentos previos':base});
+ const protectedLease=(await run('SELECT locked_by,error_message FROM documents WHERE id=$1',[doc.id])).rows[0];
+ assert.deepEqual(protectedLease,{locked_by:'wf-summarize',error_message:null});
+ // Restore extraction lease, re-extract unchanged bytes: existing summary is reused.
+ await run("UPDATE documents SET locked_by='wf-extract',locked_at=now() WHERE id=$1",[doc.id]);
+ await extract(revised);
+ assert.equal((await run('SELECT status FROM documents WHERE id=$1',[doc.id])).rows[0].status,'summarized');
+ const revision=revised.source_revision;
+ ingest.documents[0].modified_at='2026-09-03';await workflow('wf-ingest-wp','Guardar documentos y cursor',ingest);
+ assert.equal((await run('SELECT source_revision FROM documents WHERE id=$1',[doc.id])).rows[0].source_revision,revision);
+ await run('DELETE FROM bill_events WHERE document_id=$1',[old.id]);
+ // Rebuild only revised evidence, then invalidate with nothing remaining.
+ revised=(await run('SELECT * FROM documents WHERE id=$1',[doc.id])).rows[0];await bills(revised,'2026-09-24');
+ await run("UPDATE documents SET file_url='https://third-file' WHERE id=$1",[doc.id]);
+ assert.equal((await run('SELECT count(*)::int n FROM bills WHERE body_id=$1',[body])).rows[0].n,0);
+ console.log('chunk completeness, revision invalidation, stale jobs, summary reuse and bill cleanup passed');
+ // Videos: multiple recordings share the session, irrespective of arrival order.
+ const identity=new Function(fs.readFileSync(path.join(root,'n8n/code/session-identity.js'),'utf8')+'\nreturn sessionIdentity;')();
+ const video=async(external,title='Plenaria 24 de septiembre de 2026')=>{
+  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url) VALUES($1,'youtube',$2,$3,'https://youtube.com/watch?v=mock') RETURNING *",[body,external,title])).rows[0];
+  await workflow('wf-ingest-video','Guardar transcripción',{...identity(title),body_id:body,title,text:'presupuesto educación',source:'captions'}, {'Reclamar videos pendientes':v});return v;
+ };
+ const v1=await video('v1');const v2=await video('v2');const ambiguous=await video('ambiguous','Sesión sin fecha');
+ const vids=(await run('SELECT id,session_id FROM videos')).rows;
+ assert.equal(vids.find(v=>v.id===v1.id).session_id,vids.find(v=>v.id===v2.id).session_id);
+ assert.equal(vids.find(v=>v.id===ambiguous.id).session_id,null);
+ assert.equal((await run("SELECT count(*)::int n FROM videos WHERE search_vector @@ websearch_to_tsquery('public.spanish_unaccent','educacion')")).rows[0].n,3);
+ const v3=await video('video-first','Plenaria 25 de septiembre de 2026');
+ const d2=await insert('video-first');await bills(d2,'2026-09-25','primer debate','2026-09-25');
+ assert.equal((await run('SELECT count(*)::int n FROM sessions')).rows[0].n,2);
+ assert.equal((await run('SELECT s.agenda_document_id FROM sessions s JOIN videos v ON v.session_id=s.id WHERE v.id=$1',[v3.id])).rows[0].agenda_document_id,d2.id);
+ // Equal numbers in different bodies remain distinct UUIDs.
+ const other=await insert('other',senado);await bills(other,'2026-09-24');
+ assert.equal((await run("SELECT count(DISTINCT id)::int n FROM bills WHERE numero='PL-001-2026'")).rows[0].n,2);
+ // Run the actual web data layer against the disposable DB via Node's TS support.
+ const dbSource=fs.readFileSync(path.join(root,'web/lib/db.ts'),'utf8').replace('import { Pool, types, type QueryResultRow } from "pg";', 'import pg from '+JSON.stringify(path.join(root,'web/node_modules/pg/lib/index.js'))+'; const {Pool, types} = pg;');
+ tmp=fs.mkdtempSync(path.join(os.tmpdir(),'cw-regression-'));const dbPath=path.join(tmp,'db.mts');fs.writeFileSync(dbPath,dbSource);
+ process.env.DATABASE_URL=`postgresql://postgres:test@127.0.0.1:${port}/congreso_watch`;
+ const db=await import('file://'+dbPath);
+ assert.equal(await db.getBill('PL-001-2026'),null);
+ assert.equal(await db.getVideo('invalid'),null);
+ const billIds=(await run('SELECT id FROM bills')).rows;
+ for(const b of billIds) assert.equal((await db.getBill(b.id)).id,b.id);
+ assert((await db.searchDocuments('educacion')).some(x=>x.kind==='video'));
+ const bodyData=await db.getBody('camara');assert(bodyData.documents.some(x=>x.kind==='video'));
+ const session=(await run("SELECT id FROM sessions WHERE body_id=$1 AND session_date='2026-09-24'",[body])).rows[0];
+ assert.equal((await db.getSession(session.id)).source_summaries.filter(x=>x.kind==='video').length,2);
+ // Duplicate agenda resolves to canonical text/hash/summary.
+ const canonical=await insert('canonical');await run("UPDATE documents SET sha256='canonical',status='summarized' WHERE id=$1",[canonical.id]);
+ await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('document',$1,'canonical','test-model','Canonical summary')",[canonical.id]);
+ const duplicate=await insert('duplicate');await run("UPDATE documents SET status='duplicate',metadata=jsonb_build_object('duplicate_of',$2::text) WHERE id=$1",[duplicate.id,canonical.id]);
+ await run('UPDATE sessions SET agenda_document_id=$1 WHERE id=$2',[duplicate.id,session.id]);
+ assert.equal((await db.getSession(session.id)).source_summaries.find(x=>x.kind==='agenda').tl_dr,'Canonical summary');
+ for(const n of [0,1,3]) {
+  await run('DELETE FROM source_cursors');
+  for(let i=0;i<n;i++) await run('INSERT INTO source_cursors(body_id,source) VALUES($1,$2)',[body,`feed-${i}`]);
+  const expected=(await run("SELECT count(*)::int n FROM documents WHERE body_id=$1 AND status <> 'duplicate' AND created_at >= now()-interval '24 hours'",[body])).rows[0].n;
+  const home=await db.getHomeData();assert.equal(home.available,true);assert.equal(home.sources.find(x=>x.slug==='camara').new_count,expected);
+  assert(home.activities.some(x=>x.kind==='video'));assert.equal(home.sources.find(x=>x.slug==='concejo-cartagena').new_count,0);
+ }
+ // Exercise real HTTP routes from the production build against isolated data.
+ if(fs.existsSync(path.join(root,'web/.next/BUILD_ID'))) {
+  const probe=http.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));
+  const webPort=probe.address().port;await new Promise(r=>probe.close(r));
+  webProcess=spawn(process.execPath,[path.join(root,'web/node_modules/next/dist/bin/next'),'start','-p',String(webPort),'-H','127.0.0.1'],{cwd:path.join(root,'web'),env:{...process.env,DATABASE_URL:process.env.DATABASE_URL},stdio:'pipe'});
+  let output='';webProcess.stdout.on('data',c=>output+=c);webProcess.stderr.on('data',c=>output+=c);
+  for(let i=0;i<100 && !/Ready in/.test(output);i++) {if(webProcess.exitCode!==null)throw new Error(output);await new Promise(r=>setTimeout(r,100));}
+  const page=async route=>fetch(`http://127.0.0.1:${webPort}${route}`);
+  assert.equal((await page('/proyecto/PL-001-2026')).status,404);
+  assert.equal((await page('/proyecto/00000000-0000-0000-0000-000000000000')).status,404);
+  for(const b of billIds) {const response=await page('/proyecto/'+b.id);assert.equal(response.status,200);assert((await response.text()).includes('PL-001-2026'));}
+  assert.equal((await page('/video/invalid')).status,404);
+  assert.equal((await page('/video/'+v1.id)).status,200);
+  const sessionHTML=await (await page('/sesion/'+session.id)).text();
+  assert(sessionHTML.includes('Canonical summary'));assert(sessionHTML.includes('Ver video original en YouTube'));
+  assert((await (await page('/buscar?q=educacion')).text()).includes(`/video/${v1.id}`));
+  webProcess.kill();await new Promise(r=>webProcess.on('exit',r));webProcess=null;
+  console.log('production HTTP UUID/video/session/search routes passed');
+ }
+ await global.congresoPool.end();
+ console.log('UUID lookups, mixed feeds, video search, multiple recordings, session sources, duplicate resolution and cursor-independent counts passed');
+ if(process.argv.includes('--n8n')) await isolatedN8n(run,port,body);
+ // Verify the explicit reset preserves schema, roles, history, bodies and another DB.
+ await run('CREATE DATABASE n8n');
+ const separate=new Client({host:'127.0.0.1',port,user:'postgres',password:'test',database:'n8n'});await separate.connect();
+ await separate.query('CREATE TABLE untouched(value text); INSERT INTO untouched VALUES(\'preserved\')');
+ const role=(await run("SELECT oid FROM pg_roles WHERE rolname='congreso_web'")).rows[0].oid;
+ await run("UPDATE provider_state SET cooldown_until=now()+interval '1 hour',consecutive_failures=3,last_error='test'");
+ await client.query(fs.readFileSync(path.join(root,'scripts/reset-preproduction.sql'),'utf8'));
+ for(const table of ['documents','videos','summaries','summary_chunks','bills','bill_events','sessions','digests','source_cursors','ingestion_runs']) assert.equal((await run(`SELECT count(*)::int n FROM ${table}`)).rows[0].n,0);
+ assert.equal((await run('SELECT count(*)::int n FROM bodies')).rows[0].n,4);
+ assert.equal((await run('SELECT count(*)::int n FROM schema_migrations')).rows[0].n,migrations.length);
+ assert.equal((await run("SELECT oid FROM pg_roles WHERE rolname='congreso_web'")).rows[0].oid,role);
+ assert.equal((await run('SELECT count(*)::int n FROM provider_state WHERE cooldown_until IS NOT NULL OR consecutive_failures <> 0 OR last_error IS NOT NULL')).rows[0].n,0);
+ assert.equal((await separate.query('SELECT value FROM untouched')).rows[0].value,'preserved');await separate.end();
+ console.log('explicit reset preserved bodies, roles, schema, migration history and separate n8n database');
+
+})().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{if(webProcess)webProcess.kill();if(server)await new Promise(r=>server.close(r));if(client)await client.end();try{docker(['rm','-f',container]);}catch{}if(tmp)fs.rmSync(tmp,{recursive:true,force:true});});
+
+async function isolatedN8n(run,port,body) {
+ let calls=0; let failSecondChunk=false;
+ server=http.createServer((req,res)=>{let data='';req.on('data',c=>data+=c);req.on('end',()=>{
+  calls++;const request=JSON.parse(data); const fail = failSecondChunk && request.messages.some(m=>/Fragmento 2\/2/.test(m.content));
+  res.setHeader('Content-Type','application/json');if(fail){res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'broken JSON'}}]}));return;}
+  res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify({tl_dr:'Mock complete summary',temas:['Tema'],decisiones:[],votaciones:[],proyectos_mencionados:[],citaciones:[],personas:[]})}}],usage:{prompt_tokens:1,completion_tokens:1}}));
+ });});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));const mockPort=server.address().port;
+ const d=(await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title,raw_text,sha256,status) VALUES($1,'n8n','test','https://source','https://file','Acta',repeat('x',13000),'n8n-hash','extracted') RETURNING id",[body])).rows[0];
+ // Only the supplied workflow runs. No external feeds, models, or credentials.
+ const wf=load('wf-summarize');wf.id='cw-isolated-summary';wf.name='Congreso isolated regression';wf.active=false;
+ const trigger=wf.nodes.find(n=>n.type==='n8n-nodes-base.scheduleTrigger');trigger.type='n8n-nodes-base.manualTrigger';trigger.typeVersion=1;trigger.parameters={};
+ for(const n of wf.nodes) if(n.type==='n8n-nodes-base.postgres') n.credentials={postgres:{id:'cw-test-pg',name:'Disposable Postgres'}};
+ // Limit claims to our integration subject, leaving all other regression rows untouched.
+ wf.nodes.find(n=>n.name==='Reclamar video transcrito').parameters.query=wf.nodes.find(n=>n.name==='Reclamar video transcrito').parameters.query.replace("WHERE v.status = 'extracted'","WHERE false AND v.status = 'extracted'");
+ const claim=wf.nodes.find(n=>n.name==='Reclamar documento extraído');claim.parameters.query=claim.parameters.query.replace("WHERE d.status = 'extracted'",`WHERE d.id = '${d.id}'::uuid AND d.status = 'extracted'`);
+ fs.writeFileSync(path.join(tmp,'workflow.json'),JSON.stringify(wf));
+ fs.writeFileSync(path.join(tmp,'credentials.json'),JSON.stringify([{id:'cw-test-pg',name:'Disposable Postgres',type:'postgres',data:{host:'127.0.0.1',port,database:'congreso_watch',user:'postgres',password:'test',ssl:'disable'}}]));
+ const base=['run','--rm','--network','host','--user',`${process.getuid()}:${process.getgid()}`,'-v',`${tmp}:/work`,'-e','N8N_USER_FOLDER=/work','-e','N8N_ENCRYPTION_KEY=isolated-regression-encryption-key','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_BLOCK_ENV_ACCESS_IN_NODE=false','-e','N8N_RUNNERS_ENABLED=false','-e',`LLM_BASE_URL=http://127.0.0.1:${mockPort}`,'-e','LLM_MODEL=test-model','n8nio/n8n:2.38.7'];
+ const command=async args=>new Promise((resolve,reject)=>{const child=spawn('docker',[...base,...args]);let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);child.on('exit',code=>{fs.writeFileSync(path.join(tmp,`${args[0].replace(':','-')}.log`),log);if(code)reject(new Error(log.slice(-5000)));else resolve(log);});});
+ await command(['import:credentials','--input=/work/credentials.json']);
+ await command(['import:workflow','--input=/work/workflow.json']);
+ const output=await command(['execute','--id=cw-isolated-summary','--rawOutput']);
+ assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'summarized',output.slice(-4000));
+ assert.equal((await run('SELECT tl_dr FROM summaries WHERE subject_id=$1',[d.id])).rows[0].tl_dr,'Mock complete summary');
+ assert.equal(calls,3,'two chunks plus consolidation');
+ assert.equal((await run('SELECT count(*)::int n FROM summary_chunks WHERE subject_id=$1',[d.id])).rows[0].n,0);
+ // Fail chunk two: the successful checkpoint remains, and reduce is never called.
+ await run('DELETE FROM summaries WHERE subject_id=$1',[d.id]);
+ await run("UPDATE documents SET status='extracted',locked_at=NULL,locked_by=NULL WHERE id=$1",[d.id]);
+ failSecondChunk=true;calls=0;
+ await command(['execute','--id=cw-isolated-summary','--rawOutput']);
+ assert.equal(calls,2,'incomplete work must never call consolidation');
+ assert.equal((await run('SELECT count(*)::int n FROM summaries WHERE subject_id=$1',[d.id])).rows[0].n,0);
+ assert.equal((await run('SELECT count(*)::int n FROM summary_chunks WHERE subject_id=$1',[d.id])).rows[0].n,1);
+ assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'extracted');
+ // Retry maps only the missing checkpoint, then reduces the complete pair.
+ await run('UPDATE documents SET locked_at=NULL,locked_by=NULL WHERE id=$1',[d.id]);
+ failSecondChunk=false;calls=0;
+ await command(['execute','--id=cw-isolated-summary','--rawOutput']);
+ assert.equal(calls,2,'one missing map plus consolidation');
+ assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'summarized');
+ // A fully checkpointed resume skips both map calls.
+ await run('DELETE FROM summaries WHERE subject_id=$1',[d.id]);
+ await run("UPDATE documents SET status='extracted',locked_at=NULL,locked_by=NULL WHERE id=$1",[d.id]);
+ for(const i of [1,2]) await run("INSERT INTO summary_chunks(subject_type,subject_id,input_sha256,model,chunk_index,chunk_total,partial) VALUES('document',$1,'n8n-hash','test-model',$2,2,'{\"tl_dr\":\"resumed\"}')",[d.id,i]);
+ calls=0;await command(['execute','--id=cw-isolated-summary','--rawOutput']);
+ assert.equal(calls,1,'full resume only consolidates');
+ assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'summarized');
+ console.log('isolated n8n: complete, missing-chunk rejection, partial retry and full resume passed with mocked provider');
+}

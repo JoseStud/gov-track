@@ -2,13 +2,24 @@ import Link from "next/link";
 import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { SourceLink } from "@/components/SourceLink";
-import { formatDate, formatRelative, labelDocType } from "@/lib/format";
+import { formatCountdown, formatDate, formatRelative, labelDocType, providerLabel, summaryCoverageNotice } from "@/lib/format";
+import { PHASE_PRODUCTION_BUILD } from "next/constants";
 import { getHomeData } from "@/lib/db";
 
-export const dynamic = "force-dynamic";
+// ISR, not force-dynamic: the archive changes hourly at best (CW-18).
+export const revalidate = 60;
 
 export default async function HomePage() {
-  const { available, activities, agendas, bills, sources } = await getHomeData();
+  const { available, activities, agendas, bills, sources, health } = await getHomeData();
+  // `next build` prerenders this page, and a Docker build has no database: getHomeData
+  // fails fast (connectionTimeoutMillis) and the build ships the "no disponible" banner,
+  // which goes stale after `revalidate` seconds and is regenerated on the next request.
+  // At runtime, a failed regeneration must not replace a good cached page with that
+  // banner for a minute, so throw: ISR then keeps serving the last successful render
+  // and retries on the next request. Dev has no cache, so it still shows the banner.
+  if (!available && process.env.NODE_ENV === "production" && process.env.NEXT_PHASE !== PHASE_PRODUCTION_BUILD) {
+    throw new Error("Postgres unavailable while regenerating the homepage");
+  }
   const lead = activities[0];
   const briefs = activities.slice(1, 3);
 
@@ -39,9 +50,10 @@ export default async function HomePage() {
           {lead ? (
             <>
               <p className="story-meta">{lead.body_short_name} · {formatDate(lead.published_at)} · {labelDocType(lead.doc_type)}</p>
-              <h3>{lead.title}</h3>
-              <p className="lead-summary">{lead.tl_dr ?? "Este documento está disponible; su resumen todavía está en proceso."}</p>
-              <SourceLink href={lead.file_url || lead.source_url}>Abrir documento original</SourceLink>
+              <h3>{lead.kind === "video" ? <Link href={`/video/${lead.id}`}>{lead.title}</Link> : lead.title}</h3>
+              <p className="lead-summary">{lead.tl_dr ?? "Esta fuente está disponible; su resumen todavía está en proceso."}</p>
+              {lead.tl_dr && <CoverageNote metadata={lead.summary_metadata} source={lead.kind === "video" ? "de la transcripción" : "del documento"} />}
+              <SourceLink href={lead.file_url || lead.source_url}>{lead.kind === "video" ? "Ver video original" : "Abrir documento original"}</SourceLink>
             </>
           ) : (
             <EmptyState title="Todavía no hay actividad procesada">
@@ -55,8 +67,9 @@ export default async function HomePage() {
           {briefs.length ? briefs.map((item) => (
             <article key={item.id} className="brief-item">
               <p className="story-meta">{item.body_short_name} · {formatDate(item.published_at)}</p>
-              <h3>{item.title}</h3>
+              <h3>{item.kind === "video" ? <Link href={`/video/${item.id}`}>{item.title}</Link> : item.title}</h3>
               <p>{item.tl_dr ?? "Resumen en proceso."}</p>
+              {item.tl_dr && <CoverageNote metadata={item.summary_metadata} source={item.kind === "video" ? "de la transcripción" : "del documento"} />}
               <SourceLink href={item.file_url || item.source_url}>Ver fuente</SourceLink>
             </article>
           )) : <p className="muted-copy">Sin movimientos adicionales por ahora.</p>}
@@ -116,7 +129,7 @@ export default async function HomePage() {
             <Link href="/buscar?tipo=proyectos" className="text-action">Ver todos →</Link>
           </div>
           {bills.length ? bills.map((bill) => (
-            <Link key={bill.id} href={`/proyecto/${encodeURIComponent(bill.numero)}`} className="bill-row">
+            <Link key={bill.id} href={`/proyecto/${bill.id}`} className="bill-row">
               <span className="bill-number">{bill.numero}</span>
               <span className="bill-title">{bill.titulo ?? "Título no publicado"}</span>
               <span className="bill-stage">{bill.estado ?? "Estado por confirmar"}</span>
@@ -135,9 +148,30 @@ export default async function HomePage() {
               </span>
             </Link>
           )) : <p className="muted-copy">Sin conexión a las fuentes.</p>}
+          {available && (health.pending > 0 || health.failed > 0 || health.stuck > 0 || health.cooldown_until) && (
+            <div className="pipeline-health">
+              <p className="eyebrow">PROCESAMIENTO</p>
+              <dl>
+                <div><dt>En cola</dt><dd>{health.pending}</dd></div>
+                <div className={health.stuck ? "is-warning" : undefined}><dt>Reintentando</dt><dd>{health.stuck}</dd></div>
+                <div className={health.failed ? "is-error" : undefined}><dt>Detenidos</dt><dd>{health.failed}</dd></div>
+              </dl>
+              {health.cooldown_until && (
+                <small className="cooldown">{providerLabel(health.cooldown_provider)} en pausa por límite de tasa · reintenta en {formatCountdown(health.cooldown_until)}</small>
+              )}
+              {health.oldest_pending_at && (
+                <small>Más antiguo en cola: {formatRelative(health.oldest_pending_at)}</small>
+              )}
+            </div>
+          )}
         </aside>
       </section>
     </main>
   );
+}
+
+function CoverageNote({ metadata, source }: { metadata: unknown; source: string }) {
+  const notice = summaryCoverageNotice(metadata, source);
+  return notice ? <p className="coverage-note">{notice}</p> : null;
 }
 

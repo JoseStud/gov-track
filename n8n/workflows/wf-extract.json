@@ -6,7 +6,7 @@
       "name": "Cada 2 minutos",
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
-      "position": [-980, 0],
+      "position": [-1200, 0],
       "parameters": { "rule": { "interval": [{ "field": "minutes", "minutesInterval": 2 }] } }
     },
     {
@@ -14,12 +14,21 @@
       "name": "Reclamar documento",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
-      "position": [-760, 0],
+      "position": [-980, 0],
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at ASC NULLS LAST, created_at ASC\n  FOR UPDATE SKIP LOCKED LIMIT 1\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract'\nFROM candidate c WHERE d.id = c.id\nRETURNING d.id, d.title, d.file_url, d.body_id, d.source_url;",
-        "options": {}
+        "query": "WITH candidate AS (\n  SELECT id FROM documents\n  WHERE status = 'new' AND attempts < 3\n    AND NOT provider_cooling_down($1)\n    AND (locked_at IS NULL OR locked_at < now() - interval '20 minutes')\n  ORDER BY published_at DESC NULLS LAST, created_at DESC\n  FOR UPDATE SKIP LOCKED LIMIT 10\n)\nUPDATE documents d SET locked_at = now(), locked_by = 'wf-extract', attempts = d.attempts + 1\nFROM candidate c WHERE d.id = c.id\nRETURNING d.source_revision, d.id, d.title, d.file_url, d.body_id, d.source_url, d.attempts;",
+        "options": { "queryReplacement": "={{ [(() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })()] }}" }
       }
+    },
+    {
+      "id": "if-claimed",
+      "name": "¿Hay documento reclamado?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-760, 0],
+      "notes": "CW-44: a zero-row claim answers {\"success\": true} rather than no items. Stop here instead of handing that placeholder to Descargar PDF, where it fails and reads as a real error.",
+      "parameters": { "conditions": { "options": { "caseSensitive": true, "typeValidation": "strict" }, "conditions": [{ "leftValue": "={{ Boolean($json.id) }}", "rightValue": true, "operator": { "type": "boolean", "operation": "true", "singleValue": true } }], "combinator": "and" } }
     },
     {
       "id": "download-pdf",
@@ -27,6 +36,10 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [-540, 0],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
       "parameters": {
         "url": "={{ $json.file_url }}",
         "sendHeaders": true,
@@ -40,9 +53,10 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [-320, 0],
+      "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForAllItems",
-        "jsCode": "const crypto = require('crypto');\nconst out = [];\nfor (let index = 0; index < $input.all().length; index++) {\n  const item = $input.all()[index];\n  const buffer = await this.helpers.getBinaryDataBuffer(index, 'data');\n  out.push({ json: { ...item.json, sha256: crypto.createHash('sha256').update(buffer).digest('hex') }, binary: item.binary });\n}\nreturn out;"
+        "jsCode": "const crypto = require('crypto');\nconst input = $input.all();\nconst out = [];\nfor (let index = 0; index < input.length; index++) {\n  const item = input[index];\n  // itemMatching(), not claims[index]: Descargar PDF has an error output, so its\n  // success branch can carry fewer items than the claim produced, and positional\n  // matching would then attribute one document's hash and title to a different row.\n  const claim = $('Reclamar documento').itemMatching(index);\n  const buffer = await this.helpers.getBinaryDataBuffer(index, 'data');\n  out.push({\n    json: { ...claim.json, ...item.json, sha256: crypto.createHash('sha256').update(buffer).digest('hex') },\n    binary: item.binary,\n    pairedItem: { item: index },\n  });\n}\nreturn out;"
       }
     },
     {
@@ -51,6 +65,7 @@
       "type": "n8n-nodes-base.extractFromFile",
       "typeVersion": 1,
       "position": [-100, 0],
+      "onError": "continueErrorOutput",
       "parameters": { "operation": "pdf", "binaryPropertyName": "data", "options": {} }
     },
     {
@@ -59,9 +74,10 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [120, 0],
+      "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "const claimed = $('Reclamar documento').first().json;\nconst hashed = $('Calcular SHA-256').first().json;\nconst text = String($json.text || $json.data || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, title: claimed.title, file_url: claimed.file_url, sha256: hashed.sha256, text, needs_ocr: text.length < Number($env.OCR_TEXT_THRESHOLD || 500), doc_type: docType, needs_classification: !docType } };"
+        "jsCode": "const claimed = $('Reclamar documento').item.json;\nconst hashed = $('Calcular SHA-256').item.json;\nconst text = String($json.text || $json.data || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, source_revision: claimed.source_revision, title: claimed.title, file_url: claimed.file_url, sha256: hashed.sha256, text, needs_ocr: text.length < Number($env.OCR_TEXT_THRESHOLD || 500), doc_type: docType, needs_classification: !docType } };"
       }
     },
     {
@@ -78,6 +94,10 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [570, -100],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
       "parameters": {
         "method": "POST",
         "url": "={{ $env.EXTRACTOR_URL + '/pdf-text' }}",
@@ -96,6 +116,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [790, -100],
+      "onError": "continueErrorOutput",
       "parameters": { "mode": "runOnceForEachItem", "jsCode": "const base = $('Evaluar texto y título').item.json;\nreturn { json: { ...base, text: $json.text, sha256: $json.sha256 || base.sha256, ocr_used: true, page_count: $json.page_count } };" }
     },
     {
@@ -122,19 +143,20 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [1230, -100],
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
       "parameters": {
         "method": "POST",
-        "url": "https://api.anthropic.com/v1/messages",
+        "url": "={{ (() => { const cbase = $env.LLM_CLASSIFIER_BASE_URL || ''; const base = cbase || $env.LLM_BASE_URL || ''; return base ? base.replace(/\\/+$/, '') + '/chat/completions' : 'https://api.anthropic.com/v1/messages'; })() }}",
         "sendHeaders": true,
-        "headerParameters": { "parameters": [
-          { "name": "x-api-key", "value": "={{ $env.ANTHROPIC_API_KEY }}" },
-          { "name": "anthropic-version", "value": "2023-06-01" },
-          { "name": "content-type", "value": "application/json" }
-        ] },
+        "specifyHeaders": "json",
+        "jsonHeaders": "={{ (() => { const cbase = $env.LLM_CLASSIFIER_BASE_URL || ''; const base = cbase || $env.LLM_BASE_URL || ''; if (!base) return JSON.stringify({ 'content-type': 'application/json', 'x-api-key': $env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' }); const key = (cbase ? $env.LLM_CLASSIFIER_API_KEY : $env.LLM_API_KEY) || 'none'; return JSON.stringify({ 'content-type': 'application/json', authorization: 'Bearer ' + key }); })() }}",
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
-        "body": "={{ JSON.stringify({ model: $env.ANTHROPIC_CLASSIFIER_MODEL || 'claude-haiku-4-5', max_tokens: 40, temperature: 0, messages: [{ role: 'user', content: `Clasifica este título colombiano en exactamente una etiqueta: agenda, acta, ponencia, bill, acuerdo, ordenanza, resolucion, irrelevant. Título: ${$json.title}` }] }) }}",
+        "body": "={{ (() => { const cbase = $env.LLM_CLASSIFIER_BASE_URL || ''; const base = cbase || $env.LLM_BASE_URL || ''; const openai = Boolean(base); const system = 'Responde con una sola palabra de la lista, en minusculas, sin acentos, sin puntuacion y sin explicacion.'; const user = `Clasifica este título colombiano en exactamente una etiqueta: agenda, acta, ponencia, bill, acuerdo, ordenanza, resolucion, irrelevant. Título: ${$json.title}`; const model = openai ? (cbase ? $env.LLM_CLASSIFIER_MODEL : ($env.LLM_CLASSIFIER_MODEL || $env.LLM_MODEL)) : ($env.ANTHROPIC_CLASSIFIER_MODEL || 'claude-haiku-4-5'); if (!model) throw new Error(cbase ? 'LLM_CLASSIFIER_BASE_URL definido pero falta LLM_CLASSIFIER_MODEL' : 'LLM_BASE_URL definido pero falta LLM_MODEL'); const common = { model, max_tokens: 40, temperature: 0 }; return JSON.stringify(openai ? { ...common, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] } : { ...common, system, messages: [{ role: 'user', content: user }] }); })() }}",
         "options": { "timeout": 60000 }
       }
     },
@@ -144,7 +166,8 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [1450, -100],
-      "parameters": { "mode": "runOnceForEachItem", "jsCode": "const base = $('¿Título no reconocido?').item.json;\nconst allowed = ['agenda','acta','ponencia','bill','acuerdo','ordenanza','resolucion','irrelevant'];\nconst raw = String($json.content?.[0]?.text || '').toLowerCase().trim();\nconst docType = allowed.find(value => raw.includes(value)) || 'irrelevant';\nreturn { json: { ...base, doc_type: docType } };" }
+      "onError": "continueErrorOutput",
+      "parameters": {"mode": "runOnceForEachItem", "jsCode": "const base = $('¿Título no reconocido?').item.json;\nconst allowed = ['agenda','acta','ponencia','bill','acuerdo','ordenanza','resolucion','irrelevant'];\n// One response shape for every provider. Anthropic answers with content[0].text and\n// stop_reason; OpenAI-compatible providers (Groq, Cerebras, koboldcpp) answer with\n// choices[0].message.content and finish_reason. Normalising here is what lets a single\n// LLM_BASE_URL switch providers without editing any of the parsing below.\nconst choice = $json.choices?.[0];\nconst stop = choice ? choice.finish_reason : $json.stop_reason;\nconst truncated = stop === 'max_tokens' || stop === 'length';\n// koboldcpp answers 200 OK with finish_reason=error and an empty body once its Vulkan\n// context is lost -- observed here on an RX 6600 at the default prefill batch size.\n// Without this branch it reads as a parse failure and retries against a GPU that\n// cannot recover until the process restarts.\nif (stop === 'error') {\n  throw new Error('El proveedor devolvio finish_reason=error sin contenido (motor caido)');\n}\nconst answer = String(choice ? (choice.message?.content ?? '') : ($json.content?.[0]?.text ?? ''));\nconst usage = $json.usage || {};\nconst usedTokens = Number(usage.input_tokens ?? usage.prompt_tokens ?? 0)\n  + Number(usage.output_tokens ?? usage.completion_tokens ?? 0);\n// Strip accents before matching. The prompt lists unaccented labels, but Spanish output\n// routinely comes back accented as \"resolucion\", which never matched and fell straight\n// through to the irrelevant default below.\nconst raw = answer\n  .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')\n  .toLowerCase().replace(/[^a-z]+/g, ' ').trim();\nif (truncated) {\n  throw new Error(`Clasificador truncado (stop=${stop}): \"${raw}\"`);\n}\n// Whole-token match, and exactly one of them. The previous\n// `allowed.find(v => raw.includes(v))` returned the earliest label appearing ANYWHERE\n// in the response, so \"una agenda o acta\" classified as agenda -- not because it\n// matched better, but because 'agenda' comes first in the array.\nconst tokens = new Set(raw.split(' ').filter(Boolean));\nconst matches = allowed.filter(value => tokens.has(value));\nif (matches.length !== 1) {\n  // Never default to 'irrelevant'. wf-summarize excludes irrelevant permanently, so a\n  // model hiccup -- an empty response, a preamble, a refusal -- would silently and\n  // irreversibly drop the document from the archive, with no error and no retry.\n  // Throwing hands it to Registrar fallo, which records it and lets the lease retry.\n  throw new Error(`Clasificador devolvio ${matches.length} etiquetas validas (stop_reason=${stop}): \"${raw.slice(0, 200)}\"`);\n}\nreturn { json: { ...base, doc_type: matches[0] } };"}
     },
     {
       "id": "update-document",
@@ -152,27 +175,63 @@
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [1680, 0],
+      "onError": "continueErrorOutput",
       "parameters": {
         "operation": "executeQuery",
-        "query": "WITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid RETURNING id, status, doc_type, ocr_used;",
-        "options": { "queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type || 'irrelevant'] }}" }
+        "query": "-- CW-04: serialise every writer of documents.sha256 before anything else in this item.\n-- n8n sends the whole batch as one multi-statement query -- one transaction -- so this\n-- transaction-scoped lock is held until the batch commits. The duplicate check below is\n-- a separate statement and takes its snapshot only once the lock is granted, so an\n-- extract of the same bytes that committed first (a concurrent execution) is visible to\n-- it, as is an earlier item of this same batch. The later row becomes the duplicate\n-- instead of failing the whole batch on documents_sha256_unique. One fixed key rather\n-- than one per hash: a batch takes it before any other lock and never holds two keys, so\n-- two batches cannot deadlock on it. It only serialises the save, which is milliseconds.\nSELECT pg_advisory_xact_lock(hashtextextended('wf-extract:documents.sha256', 0));\nDO $$ BEGIN IF $7::boolean THEN PERFORM provider_call_succeeded($8); END IF; END $$;\nWITH duplicate AS (SELECT id FROM documents WHERE sha256 = $2 AND id <> $1::uuid LIMIT 1)\nUPDATE documents SET\n  sha256 = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $2 END,\n  raw_text = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN NULL ELSE $3 END,\n  attempts = 0,\n  ocr_used = $4::boolean, page_count = $5::int, doc_type = $6,\n  -- 'duplicate', not 'summarized': the row has no summary of its own and never will.\n  -- Marking it summarized put a permanent \"Resumen en proceso.\" ghost in the feed and\n  -- handed an empty raw_text to wf-bills. No claim selects 'duplicate'.\n  status = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN 'duplicate'::document_status WHEN EXISTS (SELECT 1 FROM summaries WHERE subject_type = 'document' AND subject_id = $1::uuid AND input_sha256 = $2 AND model = $10) THEN 'summarized'::document_status ELSE 'extracted'::document_status END,\n  metadata = CASE WHEN EXISTS (SELECT 1 FROM duplicate) THEN jsonb_set(metadata, '{duplicate_of}', to_jsonb((SELECT id::text FROM duplicate))) ELSE metadata END,\n  locked_at = NULL, locked_by = NULL, error_message = NULL\nWHERE id = $1::uuid AND source_revision = $9::int AND locked_by = 'wf-extract' RETURNING id, status, doc_type, ocr_used;",
+        "options": {"queryReplacement": "={{ [$json.id, $json.sha256, $json.text, $json.ocr_used || false, $json.page_count || null, $json.doc_type ?? null, $json.needs_classification === true, (() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })(), $json.source_revision, ($env.LLM_BASE_URL ? $env.LLM_MODEL : ($env.ANTHROPIC_MODEL || 'claude-sonnet-4-5'))] }}"}
+      }
+    },
+    {
+      "id": "extract-record-failure",
+      "name": "Registrar fallo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        200,
+        320
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE documents SET\n  attempts = CASE WHEN $3::boolean THEN GREATEST(attempts - 1, 0) ELSE attempts END,\n  status = CASE WHEN NOT $3::boolean AND attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = left($2, 2000), last_failed_at = now(),\n  locked_at = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_at END,\n  locked_by = CASE WHEN $3::boolean OR attempts >= 3 THEN NULL ELSE locked_by END,\n  updated_at = now()\nWHERE id = $1::uuid AND source_revision = $5::int AND locked_by = 'wf-extract';\n\nSELECT provider_rate_limited($4, left($2, 2000)) WHERE $3::boolean;",
+        "options": {
+          "queryReplacement": "={{ [(() => { try { return $('Reclamar documento').item.json.id } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), (() => { const e = $json.error || {}; const code = String(e.httpCode ?? e.status ?? e.code ?? ''); const blob = JSON.stringify(e).toLowerCase(); return ['429','529','503'].includes(code) || /rate.?limit|too many requests|quota|overloaded|high demand|resource_exhausted/.test(blob); })(), (() => { const c = $env.LLM_CLASSIFIER_BASE_URL; return c && c !== $env.LLM_BASE_URL ? 'llm-classifier' : 'llm'; })(), (() => { try { return $('Reclamar documento').item.json.source_revision } catch { return null } })()] }}"
+        }
+      }
+    },
+    {
+      "id": "extract-sweep",
+      "name": "Recuperar leases vencidos",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        -1200,
+        160
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- Safety net. An n8n error item from a Postgres node carries no pairedItem, so\n-- Registrar fallo cannot always tell which row failed. Anything still claimed past its\n-- lease is recorded here on the next tick instead. This is what actually makes the\n-- wiki's claim -- \"leases make abandoned work retryable\" -- true.\nUPDATE documents SET\n  status = CASE WHEN attempts >= 3 THEN 'failed'::document_status ELSE status END,\n  error_message = coalesce(error_message, 'Ejecucion interrumpida: lease vencido'),\n  last_failed_at = now(), locked_at = NULL, locked_by = NULL, updated_at = now()\nWHERE locked_by = 'wf-extract' AND locked_at < now() - interval '20 minutes';\nSELECT 1 AS swept;",
+        "options": {}
       }
     }
   ],
   "connections": {
-    "Cada 2 minutos": { "main": [[{ "node": "Reclamar documento", "type": "main", "index": 0 }]] },
-    "Reclamar documento": { "main": [[{ "node": "Descargar PDF", "type": "main", "index": 0 }]] },
-    "Descargar PDF": { "main": [[{ "node": "Calcular SHA-256", "type": "main", "index": 0 }]] },
-    "Calcular SHA-256": { "main": [[{ "node": "Extraer texto n8n", "type": "main", "index": 0 }]] },
-    "Extraer texto n8n": { "main": [[{ "node": "Evaluar texto y título", "type": "main", "index": 0 }]] },
-    "Evaluar texto y título": { "main": [[{ "node": "¿Necesita OCR?", "type": "main", "index": 0 }]] },
+    "Cada 2 minutos": { "main": [[{"node": "Recuperar leases vencidos", "type": "main", "index": 0}]] },
+    "Reclamar documento": { "main": [[{ "node": "¿Hay documento reclamado?", "type": "main", "index": 0 }]] },
+    "¿Hay documento reclamado?": { "main": [[{ "node": "Descargar PDF", "type": "main", "index": 0 }], []] },
+    "Descargar PDF": { "main": [[{"node": "Calcular SHA-256", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Calcular SHA-256": { "main": [[{"node": "Extraer texto n8n", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Extraer texto n8n": { "main": [[{"node": "Evaluar texto y título", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Evaluar texto y título": { "main": [[{"node": "¿Necesita OCR?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "¿Necesita OCR?": { "main": [[{ "node": "OCR sidecar", "type": "main", "index": 0 }], [{ "node": "Usar texto directo", "type": "main", "index": 0 }]] },
-    "OCR sidecar": { "main": [[{ "node": "Normalizar OCR", "type": "main", "index": 0 }]] },
-    "Normalizar OCR": { "main": [[{ "node": "¿Título no reconocido?", "type": "main", "index": 0 }]] },
+    "OCR sidecar": { "main": [[{"node": "Normalizar OCR", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Normalizar OCR": { "main": [[{"node": "¿Título no reconocido?", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
     "Usar texto directo": { "main": [[{ "node": "¿Título no reconocido?", "type": "main", "index": 0 }]] },
     "¿Título no reconocido?": { "main": [[{ "node": "Clasificar título económico", "type": "main", "index": 0 }], [{ "node": "Guardar extracción", "type": "main", "index": 0 }]] },
-    "Clasificar título económico": { "main": [[{ "node": "Aplicar clasificación", "type": "main", "index": 0 }]] },
-    "Aplicar clasificación": { "main": [[{ "node": "Guardar extracción", "type": "main", "index": 0 }]] }
+    "Clasificar título económico": { "main": [[{"node": "Aplicar clasificación", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Aplicar clasificación": { "main": [[{"node": "Guardar extracción", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Guardar extracción": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Recuperar leases vencidos": { "main": [[{"node": "Reclamar documento", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,

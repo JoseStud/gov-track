@@ -1,4 +1,4 @@
-.PHONY: up down logs test migrate web-dev
+.PHONY: up down logs test test-workflows test-database migrate web-dev
 
 up:
 	docker compose up -d --build
@@ -10,12 +10,21 @@ logs:
 	docker compose logs -f --tail=100
 
 migrate:
-	docker compose exec -T postgres psql -U $${POSTGRES_USER:-congreso} -d $${POSTGRES_DB:-congreso_watch} -f /docker-entrypoint-initdb.d/001_init.sql
+	./scripts/migrate.sh
 
 test:
-	docker compose build extractor
-	docker run --rm -e PYTHONPATH=/app -v "$(CURDIR)/services/extractor/tests:/tests:ro" --entrypoint pytest congreso-watch-extractor -p no:cacheprovider /tests
+	docker build --target test -t congreso-watch-extractor-test services/extractor
+	docker run --rm congreso-watch-extractor-test
+	$(MAKE) test-workflows
 	cd web && npm test
+	cd web && npm run build
+	$(MAKE) test-database
+
+test-workflows:
+	node --test n8n/tests/*.test.js
+
+test-database:
+	node scripts/test-database.js --n8n
 
 web-dev:
 	cd web && npm run dev

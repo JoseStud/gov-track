@@ -7,7 +7,7 @@
       "type": "n8n-nodes-base.scheduleTrigger",
       "typeVersion": 1.2,
       "position": [-760, 0],
-      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "30 * * * *" }] } }
+      "parameters": { "rule": { "interval": [{ "field": "cronExpression", "expression": "43 * * * *" }] } }
     },
     {
       "id": "senate-cursor",
@@ -24,6 +24,7 @@
     {
       "id": "fetch-senate-list",
       "name": "Descargar listado Joomla",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [-300, 0],
@@ -37,6 +38,7 @@
     {
       "id": "extract-links",
       "name": "Extraer enlaces PDF",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.html",
       "typeVersion": 1.2,
       "position": [-70, 0],
@@ -51,6 +53,7 @@
     {
       "id": "normalize-senate",
       "name": "Normalizar enlaces Senado",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [170, 0],
@@ -62,6 +65,7 @@
     {
       "id": "save-senate",
       "name": "Guardar Senado y cursor",
+      "onError": "continueErrorOutput",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.7,
       "position": [430, 0],
@@ -70,14 +74,32 @@
         "query": "WITH payload AS (SELECT value AS doc FROM jsonb_array_elements($3::jsonb)),\ninserted AS (\n  INSERT INTO documents (body_id, source, source_id, source_url, file_url, title, published_at, modified_at, metadata)\n  SELECT $1::uuid, $2, doc->>'source_id', doc->>'source_url', doc->>'file_url', doc->>'title', (doc->>'published_at')::timestamptz, (doc->>'modified_at')::timestamptz, doc->'metadata'\n  FROM payload ON CONFLICT (body_id, source, source_id) DO UPDATE SET source_url = EXCLUDED.source_url, file_url = EXCLUDED.file_url, title = EXCLUDED.title\n  RETURNING (xmax = 0) AS was_inserted\n), cursor_update AS (\n  UPDATE source_cursors SET last_seen_at = GREATEST(last_seen_at, $4::timestamptz), last_seen_id = GREATEST(coalesce(last_seen_id,0), coalesce($5::bigint,0)),\n    last_success_at = CASE WHEN $6::boolean THEN last_success_at ELSE now() END,\n    last_error = CASE WHEN $6::boolean THEN 'El listado Joomla no devolvió enlaces; revisar markup' ELSE NULL END, updated_at = now()\n  WHERE body_id = $1::uuid AND source = $2\n)\nSELECT count(*)::int AS discovered, count(*) FILTER (WHERE was_inserted)::int AS inserted, $6::boolean AS zero_results FROM inserted;",
         "options": { "queryReplacement": "={{ [$json.body_id, $json.source, JSON.stringify($json.documents), $json.last_seen_at, $json.last_seen_id, $json.zero_results] }}" }
       }
+    },
+    {
+      "id": "wf-ingest-senado-fail",
+      "name": "Registrar fallo",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.7,
+      "position": [
+        420,
+        280
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE source_cursors\nSET last_error = left($3, 2000), updated_at = now()\nWHERE body_id = $1::uuid AND source = $2;\n\nINSERT INTO ingestion_runs (workflow, body_id, started_at, finished_at, status, error_message)\nVALUES ($4, $1::uuid, now(), now(), 'error', left($3, 2000));",
+        "options": {
+          "queryReplacement": "={{ [(() => { try { return $('Leer cursor Senado').first().json.body_id } catch (err) { return null } })(), (() => { try { return $('Leer cursor Senado').first().json.source } catch (err) { return null } })(), String($json.error?.message || (typeof $json.error === 'string' ? $json.error : JSON.stringify($json.error)) || 'error desconocido').slice(0, 2000), 'wf-ingest-senado'] }}"
+        }
+      }
     }
   ],
   "connections": {
     "Cada hora · Senado": { "main": [[{ "node": "Leer cursor Senado", "type": "main", "index": 0 }]] },
     "Leer cursor Senado": { "main": [[{ "node": "Descargar listado Joomla", "type": "main", "index": 0 }]] },
-    "Descargar listado Joomla": { "main": [[{ "node": "Extraer enlaces PDF", "type": "main", "index": 0 }]] },
-    "Extraer enlaces PDF": { "main": [[{ "node": "Normalizar enlaces Senado", "type": "main", "index": 0 }]] },
-    "Normalizar enlaces Senado": { "main": [[{ "node": "Guardar Senado y cursor", "type": "main", "index": 0 }]] }
+    "Descargar listado Joomla": { "main": [[{"node": "Extraer enlaces PDF", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Extraer enlaces PDF": { "main": [[{"node": "Normalizar enlaces Senado", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Normalizar enlaces Senado": { "main": [[{"node": "Guardar Senado y cursor", "type": "main", "index": 0}], [{"node": "Registrar fallo", "type": "main", "index": 0}]] },
+    "Guardar Senado y cursor": { "main": [[], [{"node": "Registrar fallo", "type": "main", "index": 0}]] }
   },
   "settings": { "executionOrder": "v1", "timezone": "America/Bogota", "saveDataErrorExecution": "all" },
   "active": false,

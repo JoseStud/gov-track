@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS documents (
   CONSTRAINT documents_sha256_unique UNIQUE (sha256)
 );
 
+-- Rebuilds a stale *generated* search_vector only. Since 011 the column is plain and
+-- trigger-maintained; attgenerated = '' then, no row matches, and this is a no-op.
 DO $$
 DECLARE generated_expression text;
 BEGIN
@@ -113,7 +115,8 @@ BEGIN
   INTO generated_expression
   FROM pg_attrdef def
   JOIN pg_attribute attribute ON attribute.attrelid = def.adrelid AND attribute.attnum = def.adnum
-  WHERE def.adrelid = 'documents'::regclass AND attribute.attname = 'search_vector';
+  WHERE def.adrelid = 'documents'::regclass AND attribute.attname = 'search_vector'
+    AND attribute.attgenerated = 's';
 
   IF generated_expression NOT LIKE '%spanish_unaccent%' THEN
     DROP INDEX IF EXISTS documents_search_idx;

@@ -2,17 +2,20 @@ import { ActivityRow } from "@/components/ActivityRow";
 import { EmptyState } from "@/components/EmptyState";
 import { searchDocuments } from "@/lib/db";
 
+// The one dynamic page: the query string is unbounded, so there is nothing to cache (CW-18).
 export const dynamic = "force-dynamic";
 
-export default async function SearchPage({ searchParams }: { searchParams: Promise<{ q?: string }> }) {
-  const { q = "" } = await searchParams;
-  const results = q ? await searchDocuments(q).catch(() => []) : [];
+export default async function SearchPage({ searchParams }: { searchParams: Promise<{ q?: string | string[] }> }) {
+  const { q: raw } = await searchParams;
+  const q = (Array.isArray(raw) ? raw[0] : raw) ?? "";
+  // No catch: a database failure is not "no matches" (CW-22).
+  const results = q ? await searchDocuments(q) : [];
   return (
     <main>
       <header className="page-head search-page-head">
         <p className="eyebrow">ARCHIVO COMPLETO</p>
-        <h1>Buscar documentos</h1>
-        <p>Consulte títulos y texto extraído de PDFs. Aquí la búsqueda sí es la tarea principal.</p>
+        <h1>Buscar en el archivo</h1>
+        <p>Consulte títulos, texto de documentos y transcripciones de videos.</p>
         <form action="/buscar" method="get" className="search-form">
           <label htmlFor="q">Proyecto, persona, tema o texto del documento</label>
           <div><input id="q" name="q" defaultValue={q} autoFocus placeholder="Ej. presupuesto de Cartagena" /><button type="submit">Buscar</button></div>

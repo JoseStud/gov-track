@@ -31,7 +31,7 @@ If n8n runs in another Docker network, attach both deployments to a private shar
 | Download policy | extractor | `ALLOWED_DOWNLOAD_HOSTS`, `MAX_DOWNLOAD_MB`, `APP_USER_AGENT` |
 | Processing | extractor and n8n | `OCR_TEXT_THRESHOLD`, `WHISPER_MODEL` |
 | Model provider | n8n | `ANTHROPIC_API_KEY`, model names |
-| Video sources | n8n | four `YOUTUBE_CHANNEL_*` IDs |
+| Video sources | n8n | `YOUTUBE_CHANNEL_CONGRESO` (shared Senado/Cámara channel) and the per-body `YOUTUBE_CHANNEL_*` IDs; `YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR` stays blank — that body has no videos |
 
 Secrets belong in environment or a secret manager, never workflow JSON or Markdown.
 
@@ -93,3 +93,6 @@ Deploy in dependency order:
 4. web read-model changes.
 
 Backward-compatible contracts allow the stages to overlap. A breaking sidecar response or schema rename requires coordinated rollout and should receive an ADR.
+
+The October 1 archive reset must follow [Preproduction reset and activation](Preproduction-Reset.md).
+Do not truncate before the seven corrected workflows are installed, paused, and idle.
