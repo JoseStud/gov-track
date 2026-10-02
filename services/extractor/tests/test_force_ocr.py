@@ -25,7 +25,7 @@ GARBLED = "zqxv kkwj pplm"
 
 
 def text_of(path: Path) -> str:
-    return main._extract_pdf(path)[0]
+    return main._join_pages(main._extract_pages(path))
 
 
 @pytest.fixture

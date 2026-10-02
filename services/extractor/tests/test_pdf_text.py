@@ -69,7 +69,7 @@ def test_text_layer_pdf_needs_no_ocr(client, monkeypatch) -> None:
 
 
 def test_scanned_pdf_goes_to_ocr(client, monkeypatch) -> None:
-    serve(monkeypatch, pdf("Hoja"))
+    serve(monkeypatch, pdf("Hoja", scan=True))
     calls = ocr_writes(monkeypatch, pdf(LONG_TEXT))
     response = client.post("/pdf-text", json={"url": URL, "min_page_chars": 400}, headers=HEADERS)
     assert response.status_code == 200, response.text
@@ -101,7 +101,7 @@ LETTER = "Oficio AMC-OFI de la Alcaldia Mayor sobre el impacto fiscal del proyec
 def test_scanned_page_in_a_long_document_is_ocrd_alone(client, monkeypatch, tmp_path) -> None:
     # The document total is far above any threshold; page 2 is a scan under a typed
     # header, which the old document-wide check never looked at.
-    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf(HEADER), pdf(LONG_TEXT)))
+    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf(HEADER, scan=True), pdf(LONG_TEXT)))
     calls = ocr_writes(monkeypatch, merge(pdf("rewritten by ocr"), pdf(LETTER), pdf("rewritten by ocr")))
     response = client.post("/pdf-text", json={"url": URL, "min_page_chars": 400}, headers=HEADERS)
     assert response.status_code == 200, response.text
@@ -121,7 +121,7 @@ def test_scanned_page_in_a_long_document_is_ocrd_alone(client, monkeypatch, tmp_
 
 
 def test_threshold_zero_turns_ocr_off(client, monkeypatch) -> None:
-    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf("Hoja")))
+    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf("Hoja", scan=True)))
     ocr_writes(monkeypatch, None)
     response = client.post("/pdf-text", json={"url": URL, "min_page_chars": 0}, headers=HEADERS)
     assert response.status_code == 200, response.text
@@ -130,11 +130,82 @@ def test_threshold_zero_turns_ocr_off(client, monkeypatch) -> None:
 
 def test_threshold_defaults_to_the_environment(client, monkeypatch) -> None:
     monkeypatch.setenv("OCR_PAGE_TEXT_THRESHOLD", "1000")
-    serve(monkeypatch, pdf(LONG_TEXT))
-    calls = ocr_writes(monkeypatch, pdf(LONG_TEXT))
+    serve(monkeypatch, pdf(LONG_TEXT, scan=True))
+    calls = ocr_writes(monkeypatch, pdf(LONG_TEXT + LETTER))
     response = client.post("/pdf-text", json={"url": URL}, headers=HEADERS)
     assert response.status_code == 200, response.text
     assert calls == [{"force": True, "pages": [1]}]
+
+
+def test_legacy_zero_still_turns_ocr_off(client, monkeypatch) -> None:
+    monkeypatch.delenv("OCR_PAGE_TEXT_THRESHOLD", raising=False)
+    monkeypatch.setenv("OCR_TEXT_THRESHOLD", "0")
+    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf("Hoja", scan=True)))
+    ocr_writes(monkeypatch, None)
+    response = client.post("/pdf-text", json={"url": URL}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    assert response.json()["ocr_used"] is False
+
+
+def test_short_page_without_an_image_is_not_ocrd(client, monkeypatch) -> None:
+    # A blank separator or a "FIN" page: nothing for OCR to read, so no OCR slot.
+    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf("FIN")))
+    ocr_writes(monkeypatch, None)
+    response = client.post("/pdf-text", json={"url": URL, "min_page_chars": 400}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    assert response.json()["ocr_used"] is False
+
+
+def test_ocr_reading_less_keeps_the_original_page(client, monkeypatch) -> None:
+    # A short page of real text over an image; OCR returns less than the text layer.
+    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf("Citacion a sesion ordinaria del martes", scan=True)))
+    ocr_writes(monkeypatch, merge(pdf("rewritten by ocr"), pdf("Citac")))
+    response = client.post("/pdf-text", json={"url": URL, "min_page_chars": 400}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert "Citacion a sesion ordinaria del martes" in data["text"]
+    assert "rewritten by ocr" not in data["text"]
+    # Nothing in the stored text came from OCR.
+    assert data["ocr_used"] is False
+
+
+def test_failed_page_ocr_falls_back_to_the_text_layer(client, monkeypatch) -> None:
+    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf(HEADER, scan=True)))
+
+    async def failing_ocr(source, destination, force=False, pages=None) -> None:
+        raise main.HTTPException(status_code=504, detail="Timed out running ocrmypdf")
+
+    monkeypatch.setattr(main, "_ocr", failing_ocr)
+    response = client.post("/pdf-text", json={"url": URL, "min_page_chars": 400}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["ocr_used"] is False
+    assert "PONENCIA PARA SEGUNDO DEBATE" in data["text"]
+
+
+def test_failed_ocr_still_fails_a_document_with_no_text(client, monkeypatch) -> None:
+    serve(monkeypatch, pdf("", scan=True))
+
+    async def failing_ocr(source, destination, force=False, pages=None) -> None:
+        raise main.HTTPException(status_code=504, detail="Timed out running ocrmypdf")
+
+    monkeypatch.setattr(main, "_ocr", failing_ocr)
+    response = client.post("/pdf-text", json={"url": URL}, headers=HEADERS)
+    assert response.status_code == 504
+
+
+def test_page_count_change_keeps_the_original_text(client, monkeypatch) -> None:
+    serve(monkeypatch, merge(pdf(LONG_TEXT), pdf(HEADER, scan=True)))
+    ocr_writes(monkeypatch, merge(pdf("rewritten by ocr"), pdf(LETTER), pdf("extra page")))
+    response = client.post("/pdf-text", json={"url": URL, "min_page_chars": 400}, headers=HEADERS)
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert "rewritten by ocr" not in data["text"] and "impacto fiscal" not in data["text"]
+    assert data["ocr_used"] is False
+
+
+def test_whitespace_does_not_count_toward_the_threshold() -> None:
+    assert main._text_chars("144 \n \n \n4. CITACION \n \n") == len("1444.CITACION")
 
 
 def test_legacy_document_threshold_is_ignored(client, monkeypatch) -> None:
