@@ -18,7 +18,7 @@
 #
 # Settings come from the shell environment, then .env, then the Compose defaults:
 #   POSTGRES_USER (congreso), POSTGRES_DB (congreso_watch),
-#   WEB_DB_PASSWORD (congreso_web), DOCKER_COMPOSE (docker compose)
+#   WEB_DB_PASSWORD (required: 012 re-syncs the congreso_web role to it), DOCKER_COMPOSE (docker compose)
 #
 # Not safe to run twice concurrently.
 
@@ -39,7 +39,21 @@ setting() {
 
 PG_USER="$(setting POSTGRES_USER congreso)"
 PG_DB="$(setting POSTGRES_DB congreso_watch)"
-WEB_PASSWORD="$(setting WEB_DB_PASSWORD congreso_web)"
+WEB_PASSWORD="$(setting WEB_DB_PASSWORD '')"
+# No default (CW-51). 012 re-syncs the role's password on every replay, so a default here
+# quietly reset congreso_web to a published password whenever .env lacked the variable.
+if [ -z "$WEB_PASSWORD" ]; then
+  echo "migrate.sh: set WEB_DB_PASSWORD in .env (or the environment) first" >&2
+  exit 1
+fi
+# Nor a value that has been published: the old default, or a placeholder from an older
+# .env.example. Writing one of those is exactly what the check above exists to prevent.
+case "$WEB_PASSWORD" in
+  congreso_web|change-me*)
+    echo "migrate.sh: WEB_DB_PASSWORD is a published placeholder; generate one (openssl rand -hex 24)" >&2
+    exit 1
+    ;;
+esac
 read -r -a COMPOSE <<< "${DOCKER_COMPOSE:-docker compose}"
 
 psql_exec() {

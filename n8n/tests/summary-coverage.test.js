@@ -41,7 +41,7 @@ const runCode = async (name, { input = [], json, refs = {} }) => {
 };
 
 const params = (name, json) =>
-  new Function('$json', '$env', `return (${node(name).parameters.options.queryReplacement.slice(3, -2)});`)(json, {});
+  new Function('$json', '$env', '$execution', `return (${node(name).parameters.options.queryReplacement.slice(3, -2)});`)(json, {}, { id: '4711' });
 
 const CAST = {
   int: v => (v === null || v === undefined ? null : Number(v)),

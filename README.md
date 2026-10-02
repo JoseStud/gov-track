@@ -21,7 +21,12 @@ Architecture is documented as a Markdown wiki starting at [`wiki/Home.md`](wiki/
 
 ```bash
 cp .env.example .env
-# Change POSTGRES_PASSWORD, and set the extractor key (required, at least 32 characters):
+# Generate the two database passwords and the extractor key. All three ship blank and are
+# required: Compose refuses to start without the passwords, and the extractor refuses a
+# key under 32 characters.
+PG_PASSWORD="$(openssl rand -hex 24)"
+perl -pi -e "s/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=$PG_PASSWORD/; s/REPLACE_WITH_POSTGRES_PASSWORD/$PG_PASSWORD/g" .env
+perl -pi -e "s/^WEB_DB_PASSWORD=.*/WEB_DB_PASSWORD=$(openssl rand -hex 24)/" .env
 perl -pi -e "s/^EXTRACTOR_API_KEY=.*/EXTRACTOR_API_KEY=$(openssl rand -hex 32)/" .env
 docker compose up -d --build
 docker compose ps

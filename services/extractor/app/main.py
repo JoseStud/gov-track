@@ -7,6 +7,7 @@ import html
 import ipaddress
 import os
 import re
+import signal
 import sys
 import tempfile
 from contextlib import asynccontextmanager
@@ -164,7 +165,12 @@ def _require_api_key(x_api_key: str | None = Header(default=None)) -> None:
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
-async def _download(url: str, destination: Path) -> int:
+async def _download(url: str, destination: Path) -> tuple[int, str]:
+    """Stream `url` to `destination`; return (bytes written, sha256 hex).
+
+    The hash is taken while streaming. Reading the file back to hash it held up to
+    MAX_DOWNLOAD_MB in memory per request, and every PDF now comes through here.
+    """
     max_bytes = int(os.getenv("MAX_DOWNLOAD_MB", "100")) * 1024 * 1024
     headers = {"User-Agent": os.getenv("APP_USER_AGENT", "CongresoWatch/0.1")}
     current_url = url
@@ -195,15 +201,23 @@ async def _download(url: str, destination: Path) -> int:
                     raise HTTPException(status_code=413, detail="Remote file is too large")
 
                 downloaded = 0
+                digest = hashlib.sha256()
                 with destination.open("wb") as output:
                     async for chunk in response.aiter_bytes(64 * 1024):
                         downloaded += len(chunk)
                         if downloaded > max_bytes:
                             raise HTTPException(status_code=413, detail="Remote file exceeded size limit")
+                        digest.update(chunk)
                         output.write(chunk)
-                return downloaded
+                return downloaded, digest.hexdigest()
 
     raise HTTPException(status_code=502, detail="Too many redirects")
+
+
+def _looks_like_pdf(path: Path) -> bool:
+    # Readers accept junk before the header, so look a little past the first byte.
+    with path.open("rb") as handle:
+        return b"%PDF-" in handle.read(1024)
 
 
 def _extract_pdf(path: Path) -> tuple[str, int]:
@@ -212,35 +226,94 @@ def _extract_pdf(path: Path) -> tuple[str, int]:
     return text, len(reader.pages)
 
 
-async def _run(*args: str, timeout: int = 900) -> tuple[str, str]:
+def _tree_bytes(directory: Path) -> int:
+    total = 0
+    for path in directory.rglob("*"):
+        try:
+            if path.is_file():
+                total += path.stat().st_size
+        except FileNotFoundError:
+            pass  # renamed or removed between listing and stat; the next poll sees it
+    return total
+
+
+def _kill_group(process: asyncio.subprocess.Process) -> None:
+    # The child leads its own process group (start_new_session), so this also reaches
+    # what it spawned: ffmpeg under yt-dlp, tesseract workers under ocrmypdf. Killing only
+    # the leader left those running, orphaned, after a timeout or a disconnect.
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+async def _run(
+    *args: str,
+    timeout: int = 900,
+    watch: Path | None = None,
+    max_bytes: int | None = None,
+) -> tuple[str, str]:
+    """Run a child process to completion, or kill its whole process group.
+
+    With `watch` and `max_bytes`, everything the child writes under `watch` is capped:
+    the directory is polled and the group killed (413) once it grows past the limit.
+    That bound holds whatever the child reports about sizes in advance.
+    """
     process = await asyncio.create_subprocess_exec(
         *args,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
     )
+    exceeded = False
+
+    async def police() -> None:
+        nonlocal exceeded
+        while process.returncode is None:
+            if _tree_bytes(watch) > max_bytes:
+                exceeded = True
+                _kill_group(process)
+                return
+            await asyncio.sleep(0.5)
+
+    watcher = asyncio.ensure_future(police()) if watch is not None and max_bytes is not None else None
     try:
         stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
     except TimeoutError:
-        process.kill()
+        _kill_group(process)
         await process.communicate()
         raise HTTPException(status_code=504, detail=f"Timed out running {args[0]}")
     except asyncio.CancelledError:
         # The client disconnected. Without this the child outlives the request and keeps
         # burning CPU unattended -- the same orphan that `asyncio.to_thread` produced,
         # reached through a different door.
-        process.kill()
+        _kill_group(process)
         await process.communicate()
         raise
+    finally:
+        if watcher is not None:
+            watcher.cancel()
+    if exceeded:
+        raise HTTPException(
+            status_code=413,
+            detail=f"{args[0]} wrote more than {max_bytes // (1024 * 1024)} MB; stopped",
+        )
     if process.returncode != 0:
         message = stderr.decode("utf-8", errors="replace")[-2000:]
         raise HTTPException(status_code=422, detail=f"{args[0]} failed: {message}")
     return stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
 
 
-async def _ocr(source: Path, destination: Path) -> None:
+async def _ocr(source: Path, destination: Path, force: bool = False) -> None:
+    # --skip-text leaves pages that already carry text alone, which is right when OCR is
+    # only filling in scanned pages. A caller forcing OCR is saying the text layer itself
+    # is wrong (garbled encoding, a bad earlier OCR), and --skip-text returned exactly that
+    # layer while reporting ocr_used (CW-50). --force-ocr rasterises every page and reads
+    # it again. --redo-ocr would not do: it only replaces hidden OCR text and keeps
+    # visible text, which is where a broken font encoding lives.
     await _run(
         "ocrmypdf",
-        "--skip-text",
+        "--force-ocr" if force else "--skip-text",
         "--deskew",
         "--rotate-pages",
         "--optimize",
@@ -289,6 +362,25 @@ def _caption_preference(files: list[Path], language: str) -> list[Path]:
     return sorted(files, key=key)
 
 
+def _max_whisper_audio_seconds() -> int:
+    explicit = os.getenv("MAX_WHISPER_AUDIO_SECONDS")
+    if explicit:
+        return int(explicit)
+    # Measured at 0.23x realtime (open-issues.md, Appendix C), rounded up to 0.25 so the
+    # cap errs towards refusing work that would only just have finished.
+    return int(int(os.getenv("WHISPER_TIMEOUT_SECONDS", "1500")) / 0.25)
+
+
+_PARTIAL_SUFFIXES = (".part", ".ytdl", ".vtt", ".temp")
+
+
+def _downloaded_media(directory: Path) -> list[Path]:
+    return sorted(
+        path for path in directory.glob("media.*")
+        if path.is_file() and not path.name.endswith(_PARTIAL_SUFFIXES)
+    )
+
+
 async def _transcribe_audio(path: Path, language: str) -> str:
     # Child process, not a thread: see app/whisper_worker.py. `_run` kills it on
     # timeout, which `asyncio.to_thread` could not do.
@@ -320,20 +412,24 @@ async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
     with tempfile.TemporaryDirectory(prefix="congreso-pdf-") as temp_dir:
         source = Path(temp_dir) / "source.pdf"
         output = Path(temp_dir) / "ocr.pdf"
-        downloaded = await _download(url, source)
-        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        downloaded, digest = await _download(url, source)
+        # An error page served as 200 is the common case here. Refusing it now keeps it
+        # from taking an OCR slot only to fail there.
+        if not _looks_like_pdf(source):
+            raise HTTPException(status_code=422, detail="Downloaded file is not a PDF")
 
         try:
             text, pages = await asyncio.to_thread(_extract_pdf, source)
-        except Exception as exc:
-            if not payload.force_ocr:
-                raise HTTPException(status_code=422, detail=f"Unable to read PDF: {exc}") from exc
+        except Exception:
+            # pypdf is stricter than the pdf.js parser n8n used before every document
+            # came through here. A PDF it cannot parse goes to OCR, which repairs many,
+            # instead of failing outright; if OCR cannot read it either, that is a 422.
             text, pages = "", 0
 
         used_ocr = payload.force_ocr or len(text.strip()) < threshold
         if used_ocr:
             async with _job_slot("ocr"):
-                await _guarded(request, _ocr(source, output))
+                await _guarded(request, _ocr(source, output, force=payload.force_ocr))
                 text, pages = await asyncio.to_thread(_extract_pdf, output)
 
         if not text.strip():
@@ -389,22 +485,45 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
                 if text.strip():
                     return TranscriptResponse(text=text, source="captions", language=payload.language)
 
-        await _run(
-            *common,
-            "--format",
-            "bestaudio/best",
-            "--extract-audio",
-            "--audio-format",
-            "wav",
-            "--output",
-            output_template,
-            url,
-            timeout=900,
-        )
-        audio_files = sorted(directory.glob("*.wav"))
-        if not audio_files:
-            raise HTTPException(status_code=422, detail="yt-dlp produced no audio")
+        # The Whisper path is bounded before anything is downloaded (CW-49). It used to
+        # fetch and expand to WAV for up to 15 minutes outside the job limit, uncancelled
+        # on disconnect and outside MAX_DOWNLOAD_MB: a multi-hour session became several
+        # GB of PCM, only for Whisper to time out on it.
+        #  - the slot is taken first, so downloads count against the job limit too;
+        #  - audio Whisper cannot finish in WHISPER_TIMEOUT_SECONDS is refused by yt-dlp's
+        #    own match filter, in the same request: no extra call to YouTube. A live
+        #    stream has no duration and is refused the same way;
+        #  - the temp directory is capped at MAX_AUDIO_MB while yt-dlp writes;
+        #  - no WAV: faster-whisper decodes the downloaded audio (opus, m4a) itself.
+        max_seconds = _max_whisper_audio_seconds()
+        max_bytes = int(os.getenv("MAX_AUDIO_MB", "200")) * 1024 * 1024
         async with _job_slot("transcription"):
+            stdout, stderr = await _guarded(request, _run(
+                *common,
+                "--format",
+                "bestaudio/best",
+                "--match-filter",
+                f"duration <= {max_seconds}",
+                "--max-filesize",
+                str(max_bytes),
+                "--output",
+                output_template,
+                url,
+                timeout=900,
+                watch=directory,
+                max_bytes=max_bytes,
+            ))
+            if "does not pass filter" in stdout + stderr:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Audio is live or longer than {max_seconds} s, more than Whisper can finish in its time budget",
+                )
+            # yt-dlp exits 0 after refusing an oversized file it was told about up front.
+            if "larger than max-filesize" in stdout + stderr:
+                raise HTTPException(status_code=413, detail=f"Audio is larger than {max_bytes // (1024 * 1024)} MB")
+            audio_files = _downloaded_media(directory)
+            if not audio_files:
+                raise HTTPException(status_code=422, detail="yt-dlp produced no audio")
             text = await _guarded(request, _transcribe_audio(audio_files[0], payload.language))
         if not text.strip():
             raise HTTPException(status_code=422, detail="Whisper produced no transcript")

@@ -62,6 +62,12 @@ const activitySQL = `
    ORDER BY created_at DESC LIMIT 1) sm ON true
 `;
 
+// What a public listing shows: rows with text (extracted or summarized) that the
+// classifier did not mark irrelevant. One definition for the home feed, body pages and
+// search, which used to disagree: search returned irrelevant documents, and body pages
+// listed rows still 'new' or already 'failed' (no text, nothing to read).
+const listed = `a.status IN ('extracted','summarized') AND a.doc_type IS DISTINCT FROM 'irrelevant'`;
+
 export async function getHomeData(): Promise<{
   available: boolean;
   activities: Activity[];
@@ -72,7 +78,7 @@ export async function getHomeData(): Promise<{
 }> {
   try {
     const [activities, agendas, bills, sources, health] = await Promise.all([
-      query<Activity>(`${activitySQL} WHERE a.status IN ('extracted','summarized') AND a.doc_type IS DISTINCT FROM 'irrelevant'
+      query<Activity>(`${activitySQL} WHERE ${listed}
         ORDER BY a.published_at DESC NULLS LAST, a.created_at DESC LIMIT 16`),
       query<Agenda>(`
         SELECT s.id, s.session_date, s.corporation, s.title,
@@ -148,7 +154,7 @@ export async function getBody(slug: string): Promise<(Body & { documents: Activi
   const bodies = await query<Body>(`SELECT * FROM bodies WHERE slug = $1`, [slug]);
   if (!bodies[0]) return null;
   const documents = await query<Activity>(`${activitySQL}
-    WHERE b.slug = $1 AND a.doc_type IS DISTINCT FROM 'irrelevant' AND a.status <> 'duplicate'
+    WHERE b.slug = $1 AND ${listed}
     ORDER BY a.published_at DESC NULLS LAST, a.created_at DESC LIMIT 100`, [slug]);
   return { ...bodies[0], documents };
 }
@@ -216,7 +222,7 @@ export async function getBill(id: string) {
 export async function searchDocuments(term: string): Promise<Activity[]> {
   if (!term.trim()) return [];
   return query<Activity>(`${activitySQL}
-    WHERE a.search_vector @@ websearch_to_tsquery('public.spanish_unaccent', $1) AND a.status <> 'duplicate'
+    WHERE a.search_vector @@ websearch_to_tsquery('public.spanish_unaccent', $1) AND ${listed}
     ORDER BY ts_rank_cd(a.search_vector, websearch_to_tsquery('public.spanish_unaccent', $1)) DESC,
              a.published_at DESC NULLS LAST LIMIT 100`, [term]);
 }

@@ -13,6 +13,8 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/extract-duplicate.test.js
     node n8n/tests/bill-title.test.js
     node n8n/tests/timezone.test.js
+    node n8n/tests/extract-failure-routing.test.js
+    node n8n/tests/lease-token.test.js
 
 All read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -61,6 +63,9 @@ variants: `SEÑAL`/`SENAL`/decomposed `Ñ`, accented and unaccented `SESIÓN`/`C
 English dubs, and programmes versus sessions that merely contain a programme word. When a
 channel's titles change shape, add the new ones to the fixture with the outcome they
 *should* get and let the test say whether the filter agrees.
+For CW-49 it checks `Registrar fallo`: an extractor 429 is saturation and hands the attempt
+back without opening the YouTube breaker, while yt-dlp's own throttling text, relayed as 422,
+still opens it. It also checks that `Obtener transcripción` has no `retryOnFail`.
 Finally it covers CW-44 for this workflow: `¿Video reclamado?` passes a claimed row and
 stops the `{"success": true}` placeholder a zero-row claim emits, it is the only way into
 `Obtener transcripción`, and every node is reachable from the trigger.
@@ -71,8 +76,10 @@ claim-based workflow now routes its claim through an IF on a real identifier. Th
 checks the wiring rather than the node's existence: every claim feeds the guard, the
 guard's true branch is the only way into the first work node, its false branch is empty,
 and the condition rejects the placeholder but passes a claimed row. It also pins down why
-`wf-digest` needs no guard -- its collector is a plain `SELECT`, which n8n does answer with
-zero items.
+`wf-digest` needs no guard: its collector is a `SELECT` by n8n 2.38.7's own rule (the first
+command keyword outside parentheses, so `WITH ... SELECT` counts), and n8n does answer that
+with zero items. The rule is ported into the test, together with a check that it still reads
+a claim as an `UPDATE`.
 
 **`summary-coverage.test.js`** covers CW-03. It runs the real `Crear fragmentos`,
 `Validar resumen parcial`, `Agrupar fragmentos` and `Preparar guardado` code, simulates the
@@ -108,6 +115,26 @@ extract/summarize/bills/digest workflows uses a session-time-zone date (`CURRENT
 `now()::date`, `date_trunc` on `now()`), and wf-bills' derived `event_date` / fallback
 `session_date` stay on the Bogotá day across the 19:00-midnight window where UTC has
 already rolled over.
+
+**`extract-failure-routing.test.js`** covers CW-45, CW-46 and CW-48. It evaluates
+`wf-extract`'s `Registrar fallo` parameters as each of its five sources with 429, 503 and 529
+errors: only `Clasificar título económico` may report a provider rate limit, and only an
+`Extraer texto en sidecar` 429 counts as extractor saturation. For CW-48 it checks that n8n
+never downloads the document itself. The only HTTP nodes are the extractor call, which
+receives `file_url` in its body, and the classifier. No binary handling or `require` is
+left, and `Evaluar texto y título` takes the hash, OCR flag and page count from the
+extractor's answer. It also checks that no comment in the
+query names a parameter by number, because the Postgres node substitutes those as text,
+comments included. It also checks that the extractor call has no `retryOnFail`. The same
+three outcomes run against real Postgres and inside an isolated n8n in
+`scripts/test-database.js`.
+
+**`lease-token.test.js`** covers CW-47. It walks every Postgres node in the four
+claim-based workflows that mentions `locked_by` or `lock_summary_subject`, and binds its
+parameters with `$execution.id = 4711`. Every lease the node writes or compares must be
+the parameter that evaluates to `<workflow>:4711`. No workflow-name literal may remain.
+Sweeps may match only their own workflow by prefix, and only expired leases. Each claim
+must stamp the token.
 
 Note that node names are **not** unique across workflow files — `Registrar fallo` exists
 in three of them. Index by file *and* name; a name-only lookup silently resolves to

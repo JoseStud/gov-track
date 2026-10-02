@@ -65,14 +65,10 @@ sequenceDiagram
     N->>D: Upsert documents by source identity
     N->>D: Advance cursor after successful page processing
     N->>D: Claim one new document
-    N->>S: Download PDF
-    alt usable embedded text
-        N->>N: Extract text in n8n
-    else scanned or short text
-        N->>E: POST /pdf-text
-        E->>S: Validated, bounded download
-        E-->>N: Text, hash, OCR flag, page count
-    end
+    N->>E: POST /pdf-text with the file URL
+    E->>S: Validated, bounded download
+    E->>E: Text layer, OCR only when it is too short
+    E-->>N: Text, hash, OCR flag, page count
     N->>D: Persist extraction and classification
     N->>L: Structured summarization for relevant material
     L-->>N: Spanish JSON summary

@@ -6,8 +6,8 @@ schema, the extractor sidecar, all seven n8n workflows, the web layer, and the w
 Issues are grouped by severity and numbered `CW-nn` for reference. Each carries the
 evidence that produced it and a concrete fix.
 
-**Summary of counts:** 16 critical · 6 structural · 4 security · 18 minor (44 total).
-**Status, 2026-10-01:** 38 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
+**Summary of counts:** 18 critical · 7 structural · 6 security · 20 minor (51 total).
+**Status, 2026-10-01:** 45 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
 3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
 rolled out — see the last section.
 
@@ -72,8 +72,13 @@ severity *downward*.
   - [CW-36 — The video RSS parser has never worked](#cw-36--the-video-rss-parser-has-never-worked) ▸
   - [CW-40 — A provider rate limit permanently fails good documents](#cw-40--a-provider-rate-limit-permanently-fails-good-documents) ▸
   - [CW-43 — Summaries are attributed to a model that may not have written them](#cw-43--summaries-are-attributed-to-a-model-that-may-not-have-written-them) ▸
+  - [CW-45 — Any 429 or 503 during extraction pauses all LLM work](#cw-45--any-429-or-503-during-extraction-pauses-all-llm-work) ▸
+  - [CW-46 — One OCR-heavy batch saturates the extractor](#cw-46--one-ocr-heavy-batch-saturates-the-extractor) ▸
 - [Structural](#structural)
+  - [CW-47 — Leases identify the workflow, not the run](#cw-47--leases-identify-the-workflow-not-the-run)
 - [Security](#security)
+  - [CW-48 — n8n downloads PDFs without the extractor's protections](#cw-48--n8n-downloads-pdfs-without-the-extractors-protections)
+  - [CW-49 — The Whisper audio download is unbounded](#cw-49--the-whisper-audio-download-is-unbounded)
 - [Minor](#minor)
   - [CW-28 — No relevance filter on video](#cw-28--no-relevance-filter-on-video) ▸
   - [CW-29 — The Asamblea de Bolívar channel is empty](#cw-29--the-asamblea-de-bolívar-channel-is-empty) ▸
@@ -85,6 +90,8 @@ severity *downward*.
   - [CW-41 — The provider switch is all-or-nothing, which is the wrong granularity](#cw-41--the-provider-switch-is-all-or-nothing-which-is-the-wrong-granularity) ▸
   - [CW-42 — The pipeline was welded to one vendor's API shape](#cw-42--the-pipeline-was-welded-to-one-vendors-api-shape) ▸
   - [CW-44 — An empty claim still produces an error item](#cw-44--an-empty-claim-still-produces-an-error-item) ▸
+  - [CW-50 — `force_ocr` cannot re-OCR pages that already have text](#cw-50--force_ocr-cannot-re-ocr-pages-that-already-have-text) ▸
+  - [CW-51 — Smaller inconsistencies: listings, the digest, default passwords, pytest](#cw-51--smaller-inconsistencies-listings-the-digest-default-passwords-pytest)
 - [Appendix A — Failure-path patch](#appendix-a--failure-path-patch)
 - [Appendix B — What is working well](#appendix-b--what-is-working-well)
 - [Appendix C — Empirical validation (2026-09-20)](#appendix-c--empirical-validation-2026-09-20)
@@ -1001,6 +1008,48 @@ The cooldown is surfaced on the homepage next to the backlog, so an operator can
 "the queue is not moving" apart from "the queue is not moving because the provider is
 throttling us".
 
+### CW-45 — Any 429 or 503 during extraction pauses all LLM work
+
+**Severity:** critical · **Area:** `wf-extract` · **FIXED**
+
+`Registrar fallo` takes the error output of nine nodes, but CW-40's rate-limit test looked
+only at the error: any 429/529/503, or rate-limit wording, called
+`provider_rate_limited('llm')`. A government site answering 503 to `Descargar PDF`, or
+the extractor's own "saturated" 429 to `OCR sidecar`, opened the LLM pause, which backs
+off to 30 minutes and gates extraction, summaries and the digest.
+
+**Fix.** `Registrar fallo` reads `$prevNode.name` and only `Clasificar título económico`
+can be rate-limited. Other 429/503s are ordinary failures that cost an attempt.
+
+**▸ Measured** in an isolated n8n 2.38.7 by `scripts/test-database.js --n8n`: one
+execution, three documents failing at three different nodes, and only the classifier's
+429 opened the breaker. `n8n/tests/extract-failure-routing.test.js` fails 31 checks
+against the previous workflow.
+
+### CW-46 — One OCR-heavy batch saturates the extractor
+
+**Severity:** critical · **Area:** `wf-extract`, extractor · **FIXED**
+
+A claim takes up to 10 documents and the HTTP Request node sends all of them at once,
+while the extractor accepts `EXTRACTOR_MAX_CONCURRENT_JOBS` (2) and answers the rest
+429. Before CW-45 that opened the LLM pause. The obvious fix does not work: in n8n
+2.38.7 the node's *batching* option only staggers request starts and never waits for a
+response. Overlapping two-minute executions would saturate the extractor anyway.
+
+n8n's `retryOnFail` made it worse. It retries only when the *first* item of the main
+output is an error, and then re-runs the whole node, so every OCR job in the batch ran
+again, including the ones that had already finished.
+
+**Fix.** An extractor 429 from `OCR sidecar` is its own outcome: the attempt is refunded
+and the lease shortened, so the row is reclaimed in about five minutes rather than being
+re-downloaded on every tick. `retryOnFail` is removed from `OCR sidecar`.
+
+**Still open.** Since CW-48 the node is `Extraer texto en sidecar` and n8n no longer
+downloads anything. A surplus OCR document is still downloaded once by the extractor
+before being refused; the extractor could refuse earlier when it is already full. The
+same first-item retry behavior still applies to the classifier, where a re-run costs
+less but still repeats work.
+
 ---
 
 ## Structural
@@ -1218,6 +1267,37 @@ lost identity costs one unrecorded message instead of an execution. And a
 locked past its lease — which needs no paired-item data at all. That sweeper is what
 actually makes the wiki's claim true: *"leases make abandoned work retryable"*.
 
+### CW-47 — Leases identify the workflow, not the run
+
+**Severity:** structural · **Area:** `wf-extract`, `wf-bills`, `wf-summarize`, `wf-ingest-video` · **FIXED**
+
+Every claim stamped `locked_by` with the workflow's name, and every write matched on it.
+A run that outlived its lease looked exactly like the run that reclaimed the row. Its
+late success or failure landed on the new lease and released it, and the new holder's
+result was then rejected because the row was no longer locked. The source-revision
+guard did not help, because both runs had the same revision. A worst-case `wf-extract` run
+(download retries, a 900 s OCR call, classifier retries) is around 24 minutes against a
+20-minute lease. `wf-ingest-video` was worse: `Guardar transcripción` and its
+`Registrar fallo` did not check the lease at all.
+
+**Fix.** Claims write `'<workflow>:' + $execution.id`, and every write in the four
+workflows matches that exact value, including `Guardar transcripción`, its session
+insert and the video `Registrar fallo`. Migration `014_per_run_leases.sql` gives
+`lock_summary_subject` the lease as an argument, so summary checkpoints follow the same
+rule. The sweeps match `split_part(locked_by, ':', 1)`, which also covers leases left in
+the old form. The stale run's work is discarded: it was already counted against the row
+when its lease expired.
+
+Verified by `n8n/tests/lease-token.test.js`, which fails 37 checks against the previous
+workflows. `scripts/test-database.js` adds two checks:
+- **Against Postgres:** a stale run cannot save, fail, checkpoint or write bills, and
+  the holder's writes still land.
+- **In isolated n8n 2.38.7:** both real executions use their own `<workflow>:<id>` token.
+
+**Not changed.** The lease windows themselves (20, 30 and 40 minutes). A slow
+`wf-extract` run still loses its result once it passes 20 minutes. The difference is
+that the loss is now clean and goes to the stale run instead of the current one.
+
 ---
 
 ## Security
@@ -1357,6 +1437,88 @@ developer conveniences.
 **Fix.** Bind to loopback only (`127.0.0.1:5432:5432`) at minimum, or move the port
 publish into a `docker-compose.override.yml` that is not used in deployment. Same for
 extractor `8099` per CW-13.
+
+### CW-48 — n8n downloads PDFs without the extractor's protections
+
+**Severity:** security · **Area:** `wf-extract`, extractor · **FIXED**
+
+`Descargar PDF` fetched `file_url` straight from the feed in n8n: no host allowlist, no
+HTTPS requirement, no redirect re-check and no size cap, with the whole body held as
+n8n binary data. The extractor's download policy applied only to the second download it
+made for OCR, so every OCR'd PDF was fetched twice and only one fetch was protected.
+n8n's HTTP Request node has no maximum-size option, so the download could not be made
+safe where it was.
+
+**Fix.** `wf-extract` sends the claimed `file_url` to the extractor's `/pdf-text` for
+every document. The extractor downloads it once under its policy, hashes the bytes while
+streaming (it used to read the file back into memory to hash it), reads the text layer
+and runs OCR only below `OCR_TEXT_THRESHOLD`. Seven nodes are gone: download, hash,
+pdf.js extraction, the OCR branch and its two normalisers. With them goes the only
+`require('crypto')`, so `NODE_FUNCTION_ALLOW_BUILTIN=crypto` is no longer needed.
+
+pypdf is stricter than pdf.js, so two extractor changes come with the move. A body that
+does not start like a PDF (an error page served as 200) is refused with 422 before it can
+take an OCR slot. A PDF that pypdf cannot parse goes to OCR instead of failing outright.
+
+Every `file_url` in the live archive (193 rows on three hosts) is HTTPS and allow-listed,
+and every ingest adapter builds HTTPS URLs on allow-listed hosts.
+
+**▸ Measured** in isolated n8n 2.38.7 by `scripts/test-database.js --n8n`. The mock
+extractor records every path requested of it, and n8n asked it for no document directly.
+The success path stored the extractor's hash, OCR flag and page count. New extractor
+tests cover the streamed hash, the size cap, redirect re-checks, error-page refusal and
+the parse-error fallback.
+
+**Trade-off.** Text extraction is not counted against the job limit, so a batch of ten
+large text-layer PDFs is parsed concurrently in the extractor, as it used to be in n8n.
+
+### CW-49 — The Whisper audio download is unbounded
+
+**Severity:** security · **Area:** extractor `/transcript`, `wf-ingest-video` · **FIXED**
+
+When captions were missing, `/transcript` downloaded the audio and expanded it to WAV
+for up to 15 minutes before the job limit applied. The download was not counted against
+`EXTRACTOR_MAX_CONCURRENT_JOBS`, not cancelled on client disconnect, and not covered by
+`MAX_DOWNLOAD_MB`. A multi-hour session became several GB of PCM in a temporary
+directory, only for Whisper to time out on it: at the measured speed, the 1500 s budget
+covers about 100 minutes of audio (CW-25 already suggested refusing longer audio).
+
+Reproducing the kill path found a second problem. `_run` killed only the child it
+started. A grandchild (ffmpeg under yt-dlp, tesseract under ocrmypdf) survived holding
+the output pipe, so the `communicate()` after the kill blocked until the grandchild
+finished. A test with a `sleep 60` grandchild took the full 60 s to return.
+
+**Fix.**
+- **Job slot first:** the slot is taken before the audio download, so a saturated
+  extractor answers 429 without fetching anything.
+- **Duration cap:** yt-dlp's `--match-filter "duration <= N"` refuses, in the same
+  request, audio longer than the Whisper budget. N is `WHISPER_TIMEOUT_SECONDS / 0.25`,
+  or `MAX_WHISPER_AUDIO_SECONDS` if set. Live streams have no duration and are refused
+  the same way. Both return 413.
+- **Size cap:** the temporary directory is polled and the process group killed past
+  `MAX_AUDIO_MB` (200). That is the hard bound: yt-dlp's `--max-filesize` only checks
+  the declared size.
+- **No WAV:** faster-whisper decodes the downloaded opus or m4a itself. Checked in the
+  shipped image: both decode to 16 kHz.
+- **Cancellation:** the download runs under the disconnect watcher. Every child runs in
+  its own process group, and a timeout, disconnect or size breach kills the whole group.
+- **`wf-ingest-video`:**
+  - An extractor 429 refunds the attempt without opening the YouTube breaker. That
+    breaker had opened on *any* 429, but YouTube throttling actually arrives as the
+    extractor's 422 carrying yt-dlp's message.
+  - `retryOnFail` is removed from `Obtener transcripción`. As in CW-46, a first-item
+    failure re-ran every call in the batch, including finished Whisper jobs.
+
+Verified by 10 new extractor tests, two of which use real process trees: the old `_run`
+fails the process-group tests and took 120 s to do so. A `wf-ingest-video` routing test
+covers the 429/422 split, and the database harness checks the refund and breaker
+behaviour against Postgres.
+
+**Not changed.** A video refused for length is charged an attempt on each hourly run and
+fails after three. A live stream refused this way can therefore be failed before it
+ends. n8n's 30-minute timeout on `Obtener transcripción` is still shorter than a full
+download plus Whisper; when it fires, the extractor now cancels the work rather than
+finishing it unattended.
 
 ---
 
@@ -1996,6 +2158,83 @@ first-node failure has to be picked out of a stream of routine ones.
 **Fix.** Guard the claim outputs with an IF on a real identifier (`$json.id` present)
 before the work begins, in each of the claim-based workflows. Not attempted here: it
 touches every workflow's topology, and nothing currently depends on it being wrong.
+
+### CW-50 — `force_ocr` cannot re-OCR pages that already have text
+
+**Severity:** minor · **Area:** `services/extractor/app/main.py` · **FIXED**
+
+`_ocr` always passed `--skip-text`, so ocrmypdf left alone every page that already had
+text. Forcing OCR is meant for a PDF whose text layer is wrong, and that PDF has text on
+every page. The request therefore returned the bad layer unchanged, reported
+`ocr_used: true`, and gave no sign that nothing had been read.
+
+**Fix.** `force_ocr` now runs `--force-ocr`, which rasterises and re-reads every page.
+The automatic path, where the text layer is merely too short, keeps `--skip-text`.
+`--redo-ocr` is not used: it replaces only hidden OCR text and keeps visible text, which
+is where a broken font encoding lives.
+
+**▸ Measured** with the real ocrmypdf 16.7 and Tesseract in the extractor test image:
+- **Fixture:** an image-only "scan" of `PRESUPUESTO GENERAL DE LA NACION`, with an
+  invisible garbled text layer laid over it.
+- **`--skip-text`:** returns the garbled layer, exactly as before.
+- **`--force-ocr`:** returns the text in the image.
+
+### CW-51 — Smaller inconsistencies: listings, the digest, default passwords, pytest
+
+**Severity:** minor · **Area:** `web/lib/db.ts`, `wf-digest`, `docker-compose.yml`, `scripts/migrate.sh`, extractor image · **FIXED**
+
+Five separate problems, fixed together.
+
+1. **Listings disagreed.** The home feed showed rows with text that were not
+   `irrelevant`. Search showed `irrelevant` rows, and body pages listed rows still `new`
+   or already `failed`. **Fix:** all three now use one `listed` clause.
+2. **The digest used stale summaries.** It took a document's latest summary without
+   checking that it matched the current file. **Fix:** it now matches
+   `input_sha256 = sha256`, as the site does.
+3. **The digest left out videos and counted duplicates.** **Fix:** videos are included,
+   with summaries matched to the current transcript, and duplicates are excluded.
+4. **The digest lost the day if the LLM was paused at 06:00.** The pause check sat in
+   the collector and the trigger fired once, so a paused or failed run meant no digest
+   at all. **Fix:**
+   - the trigger runs hourly from 06:00 to 23:00;
+   - the collector returns only bodies without today's digest;
+   - the window is fixed to the 24 hours ending at 06:00 Bogotá, so a retry summarises
+     exactly what the 06:00 run would have;
+   - nothing runs before 06:00;
+   - retries stop for the day after three failures since 06:00 that were not rate
+     limits. Without this cap, a failure that repeats every hour (a draft the validator
+     always rejects) would cost up to eighteen LLM calls a day per body. `Registrar fallo`
+     marks each `ingestion_runs` row with `metadata.rate_limited`, so rate-limited runs,
+     which the pause already holds back, do not count.
+   The collector is still a SELECT by n8n's own rule (`WITH ... SELECT`), so an empty
+   result still produces no items.
+5. **Compose fell back to published passwords.** It used `congreso` and `congreso_web`
+   when they were unset, while `EXTRACTOR_API_KEY` was already required. `migrate.sh` also
+   defaulted `WEB_DB_PASSWORD`, and 012 re-syncs the role's password on every replay. A
+   missing variable therefore quietly reset `congreso_web` to the published value. The
+   local stack (`/home/anxiarch/gov-track`) was running on the default owner password.
+   **Fix:** both passwords are required (`:?`) in Compose, and `migrate.sh` refuses to run
+   without `WEB_DB_PASSWORD` or with a published one (`congreso_web`, `change-me*`).
+   `.env.example` ships both passwords blank, so `cp .env.example .env` no longer gets
+   past the check with a placeholder; the README generates them. Postgres applies `POSTGRES_PASSWORD` only when it creates a
+   volume, so changing it on an existing volume means `ALTER ROLE` first.
+6. **pytest shipped in the runtime image.** **Fix:** it moved to `requirements-dev.txt`,
+   installed only in the Dockerfile's `test` stage. `import pytest` fails in the
+   runtime image.
+
+Verified by `scripts/test-database.js`:
+- **Listings:** search and body pages, through the real web data layer.
+- **Digest collector, with `now()` pinned:** the window edges, current versus stale
+  summaries, videos, duplicates, an existing digest, the pause and its retry, nothing
+  before 06:00, and the three-failure cap, with failures recorded by `Registrar fallo`.
+
+**Not changed.** Compose can only require a value, not reject a weak one: a password typed
+by hand is not checked. A digest save that fails can lose its `body_id` (Postgres error
+items carry no pairedItem) and then does not count towards the cap.
+
+**Deploy note.** Migration 014 (CW-47) removes the four-argument `lock_summary_subject`.
+Deactivate `wf-summarize` before migrating and reactivate it after importing the new export;
+see [Deployment and operations](wiki/Deployment-and-Operations.md#upgrading-to-migration-014-per-run-leases).
 
 ---
 

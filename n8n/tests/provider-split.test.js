@@ -12,8 +12,9 @@ const ITEM = { title: 'Convocatoria a rueda de prensa', chunk: 'T', chunk_index:
                error: { httpCode: '429', message: 'rate limit' } };
 
 function evalExpr(expr, env) {
-  return new Function('$env', '$json', '$', `return (${expr.slice(3, -2)});`)(
-    env, ITEM, () => ({ item: { json: ITEM } }));
+  // $prevNode: Registrar fallo decides by source node (CW-45). The key is the same either way.
+  return new Function('$env', '$json', '$', '$prevNode', '$execution', `return (${expr.slice(3, -2)});`)(
+    env, ITEM, () => ({ item: { json: ITEM } }), { name: 'Clasificar título económico' }, { id: '4711' });
 }
 
 // Key by file as well as name: "Registrar fallo" exists in all three workflows, and a

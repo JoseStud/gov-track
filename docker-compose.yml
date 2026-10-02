@@ -7,9 +7,13 @@ services:
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-congreso_watch}
       POSTGRES_USER: ${POSTGRES_USER:-congreso}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-congreso}
+      # Required, like EXTRACTOR_API_KEY (CW-51). These used to fall back to `congreso` and
+      # `congreso_web`, so a missing .env started a database with published passwords.
+      # Postgres applies POSTGRES_PASSWORD only when the volume is first created; to change
+      # it on an existing volume, ALTER ROLE first, then update .env.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       # Password for the read-only congreso_web role (012_web_readonly_role.sh).
-      WEB_DB_PASSWORD: ${WEB_DB_PASSWORD:-congreso_web}
+      WEB_DB_PASSWORD: ${WEB_DB_PASSWORD:?set WEB_DB_PASSWORD in .env}
     # Loopback only: nothing outside the Compose network needs Postgres. The host publish
     # exists for developer psql and the Socrata backfill (PUBLIC_DATABASE_URL).
     ports:
@@ -36,6 +40,11 @@ services:
       MAX_DOWNLOAD_MB: ${MAX_DOWNLOAD_MB:-100}
       OCR_TEXT_THRESHOLD: ${OCR_TEXT_THRESHOLD:-500}
       WHISPER_MODEL: ${WHISPER_MODEL:-small}
+      # Whisper path only (CW-49): bytes yt-dlp may write, and the longest audio accepted.
+      # Unset MAX_WHISPER_AUDIO_SECONDS follows WHISPER_TIMEOUT_SECONDS (1500 s -> 6000 s).
+      MAX_AUDIO_MB: ${MAX_AUDIO_MB:-200}
+      MAX_WHISPER_AUDIO_SECONDS: ${MAX_WHISPER_AUDIO_SECONDS:-}
+      WHISPER_TIMEOUT_SECONDS: ${WHISPER_TIMEOUT_SECONDS:-1500}
       EXTRACTOR_MAX_CONCURRENT_JOBS: ${EXTRACTOR_MAX_CONCURRENT_JOBS:-2}
     # Loopback only: n8n reaches the extractor as http://extractor:8099 over the shared
     # network. The host publish is for local curl checks, not for other machines.
@@ -64,7 +73,7 @@ services:
     restart: unless-stopped
     environment:
       # SELECT-only role (CW-14), not the owner. WEB_DB_PASSWORD must be URL-safe here.
-      DATABASE_URL: ${WEB_DATABASE_URL:-postgresql://congreso_web:${WEB_DB_PASSWORD:-congreso_web}@postgres:5432/${POSTGRES_DB:-congreso_watch}}
+      DATABASE_URL: ${WEB_DATABASE_URL:-postgresql://congreso_web:${WEB_DB_PASSWORD:?set WEB_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-congreso_watch}}
       NEXT_PUBLIC_SITE_URL: ${NEXT_PUBLIC_SITE_URL:-http://localhost:3000}
     ports:
       - "3000:3000"

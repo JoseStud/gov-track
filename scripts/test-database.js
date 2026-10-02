@@ -13,7 +13,8 @@ const load = f=>JSON.parse(fs.readFileSync(path.join(root,`n8n/workflows/${f}.js
 const node = (f,n)=>load(f).nodes.find(x=>x.name===n).parameters;
 const literal = x => x == null ? 'NULL' : typeof x==='boolean' ? String(x) : typeof x==='number' ? String(x) : escapeLiteral(String(x));
 const sql = (query,values)=>query.replace(/\$(\d+)\b/g,(_,i)=>literal(values[Number(i)-1]));
-const params = (p,json,refs={},env={})=>new Function('$json','$','$env',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env);
+// exec is the n8n execution id: leases are '<workflow>:<execution id>' (CW-47).
+const params = (p,json,refs={},env={},prev='Extraer texto en sidecar',exec='regression')=>new Function('$json','$','$env','$prevNode','$execution',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env,{name:prev},{id:exec});
 const env = {LLM_BASE_URL:'http://mock',LLM_MODEL:'test-model'};
 let client, server, tmp, webProcess;
 (async()=>{
@@ -21,7 +22,7 @@ let client, server, tmp, webProcess;
  const port = Number(docker(['port',container,'5432/tcp']).trim().split(':').at(-1));
  for(let i=0;i<60;i++) {try {client=new Client({host:'127.0.0.1',port,user:'postgres',password:'test',database:'congreso_watch'});await client.connect();break;}catch{await new Promise(r=>setTimeout(r,500));}}
  const run=async(q,v=[])=>client.query(sql(q,v));
- const workflow=async(f,n,json,refs={},e=env)=>{const p=node(f,n);return run(p.query,params(p,json,refs,e));};
+ const workflow=async(f,n,json,refs={},e=env,prev,exec)=>{const p=node(f,n);return run(p.query,params(p,json,refs,e,prev,exec));};
  // Both initial application and complete replay, including the web role script.
  const migrations=fs.readdirSync(path.join(root,'db/migrations')).sort();
  for(let replay=0;replay<2;replay++) for(const m of migrations) {
@@ -37,10 +38,10 @@ let client, server, tmp, webProcess;
  const insert=async(source='a',b=body)=> (await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title,modified_at,metadata) VALUES($1,'test',$2,'https://source','https://file','Agenda','2026-09-01','{\"internal\":true}') RETURNING *",[b,source])).rows[0];
  let doc=await insert();
  const extract=async(d,hash='bytes')=>workflow('wf-extract','Guardar extracción',{id:d.id,source_revision:d.source_revision,sha256:hash,text:'Proyecto de Ley 1 de 2026 primer debate',doc_type:'agenda'}, {},env);
- await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
  await extract(doc);
  // Completeness prevents both reduce and final save; successful checkpoints survive.
- await run("UPDATE documents SET locked_by='wf-summarize',locked_at=now() WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-summarize:regression',locked_at=now() WHERE id=$1",[doc.id]);
  const base={subject_type:'document',subject_id:doc.id,input_sha256:'bytes',model:'test-model',source_revision:1,chunk_total:2,title:'Agenda',truncated:false,chars_total:15000,chars_covered:15000};
  const checkpoint=async(i,total=2)=>workflow('wf-summarize','Guardar fragmento',{...base,chunk_index:i,chunk_total:total,partial:{tl_dr:'partial'},token_count:1});
  const final={...base,tl_dr:'complete',bullets:[],entities:{},token_count:2,metadata:{truncated:false,chars_total:15000,chars_covered:15000}};
@@ -59,7 +60,7 @@ let client, server, tmp, webProcess;
  // Bill/session evidence, then an older event: latest stage is preserved.
  const derive = json=>new Function('$json',node('wf-bills','Derivar identidad y etapa').jsCode)(json).json;
  const bills=async(d,date,stage='primer debate',sessionDate='2026-09-24')=>{
-  await run("UPDATE documents SET locked_by='wf-bills',locked_at=now() WHERE id=$1",[d.id]);
+  await run("UPDATE documents SET locked_by='wf-bills:regression',locked_at=now() WHERE id=$1",[d.id]);
   return workflow('wf-bills','Guardar proyectos y sesión',{...d,doc_type:'agenda',bills:[{numero:'PL-001-2026',titulo:'Por el cual se prueba una ley',stage,event_date:date}],session_date:sessionDate,corporation:'plenaria'});
  };
  await bills(doc,'2026-09-24','segundo debate');
@@ -78,7 +79,7 @@ let client, server, tmp, webProcess;
  await run("UPDATE documents SET modified_at='2026-09-03' WHERE id=$1",[doc.id]);
  revised=(await run('SELECT * FROM documents WHERE id=$1',[doc.id])).rows[0];
  assert.equal((await run('SELECT agenda_document_id FROM sessions')).rows[0].agenda_document_id,null);
- await run("UPDATE documents SET locked_by='wf-extract',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now(),attempts=1 WHERE id=$1",[doc.id]);
  await extract(doc,'stale');
  assert.equal((await run('SELECT sha256 FROM documents WHERE id=$1',[doc.id])).rows[0].sha256,null);
  await workflow('wf-extract','Registrar fallo',{error:{message:'stale'}},{'Reclamar documento':doc});
@@ -89,12 +90,12 @@ let client, server, tmp, webProcess;
  assert.equal((await run('SELECT estado FROM bills WHERE body_id=$1',[body])).rows[0].estado,'primer debate');
  await workflow('wf-bills','Registrar fallo',{error:{message:'stale bill failure'}},{'Reclamar documento resumido':doc});
  assert.equal((await run('SELECT error_message FROM documents WHERE id=$1',[doc.id])).rows[0].error_message,null);
- await run("UPDATE documents SET locked_by='wf-summarize',locked_at=now() WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-summarize:regression',locked_at=now() WHERE id=$1",[doc.id]);
  await workflow('wf-summarize','Registrar fallo',{error:{message:'stale summary failure'}},{'Cargar fragmentos previos':base});
  const protectedLease=(await run('SELECT locked_by,error_message FROM documents WHERE id=$1',[doc.id])).rows[0];
- assert.deepEqual(protectedLease,{locked_by:'wf-summarize',error_message:null});
+ assert.deepEqual(protectedLease,{locked_by:'wf-summarize:regression',error_message:null});
  // Restore extraction lease, re-extract unchanged bytes: existing summary is reused.
- await run("UPDATE documents SET locked_by='wf-extract',locked_at=now() WHERE id=$1",[doc.id]);
+ await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now() WHERE id=$1",[doc.id]);
  await extract(revised);
  assert.equal((await run('SELECT status FROM documents WHERE id=$1',[doc.id])).rows[0].status,'summarized');
  const revision=revised.source_revision;
@@ -106,13 +107,162 @@ let client, server, tmp, webProcess;
  await run("UPDATE documents SET file_url='https://third-file' WHERE id=$1",[doc.id]);
  assert.equal((await run('SELECT count(*)::int n FROM bills WHERE body_id=$1',[body])).rows[0].n,0);
  console.log('chunk completeness, revision invalidation, stale jobs, summary reuse and bill cleanup passed');
+ // CW-45/46: what a wf-extract failure does depends on the node that raised it.
+ const failing=await insert('failure-routing');
+ const lease=async(attempts=1)=>{await run("DELETE FROM provider_state");await run("UPDATE documents SET locked_by='wf-extract:regression',locked_at=now(),attempts=$2,status='new',error_message=NULL WHERE id=$1",[failing.id,attempts]);};
+ const fail=(prev,code,message)=>workflow('wf-extract','Registrar fallo',{error:{httpCode:String(code),message}},{'Reclamar documento':failing},env,prev);
+ const failure=async()=>(await run("SELECT attempts,status,locked_by,extract(epoch FROM now()-locked_at)::int/60 AS lease_age_min,provider_cooling_down('llm') AS paused FROM documents WHERE id=$1",[failing.id])).rows[0];
+ await lease();await fail('Extraer texto en sidecar',502,'Source returned 503 for https://file');
+ assert.deepEqual(await failure(),{attempts:1,status:'new',locked_by:'wf-extract:regression',lease_age_min:0,paused:false});
+ await lease();await fail('Extraer texto en sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
+ assert.deepEqual(await failure(),{attempts:0,status:'new',locked_by:'wf-extract:regression',lease_age_min:15,paused:false});
+ await lease(3);await fail('Extraer texto en sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
+ assert.deepEqual(await failure(),{attempts:2,status:'new',locked_by:'wf-extract:regression',lease_age_min:15,paused:false});
+ await lease(3);await fail('Extraer texto en sidecar',502,'Source returned 503 for https://file');
+ assert.deepEqual(await failure(),{attempts:3,status:'failed',locked_by:null,lease_age_min:null,paused:false});
+ await lease();await fail('Clasificar título económico',429,'rate limit');
+ assert.deepEqual(await failure(),{attempts:0,status:'new',locked_by:null,lease_age_min:null,paused:true});
+ // A deferred row is not claimable until its shortened lease runs out.
+ await lease();await fail('Extraer texto en sidecar',429,'Extractor is saturated (2/2 ocr jobs)');
+ // Rolled back: the claim takes up to ten rows, and the other fixtures must stay unclaimed.
+ const claims=async()=>{await run('BEGIN');try{return (await run(node('wf-extract','Reclamar documento').query,['llm'])).rows.some(r=>r.id===failing.id);}finally{await run('ROLLBACK');}};
+ assert.equal(await claims(),false);
+ await run("UPDATE documents SET locked_at=now()-interval '21 minutes' WHERE id=$1",[failing.id]);
+ assert.equal(await claims(),true);
+ await run("DELETE FROM provider_state");await run('DELETE FROM documents WHERE id=$1',[failing.id]);
+ console.log('extract failure routing passed');
+ // CW-47: a run whose lease was taken over cannot save, fail, checkpoint or write bills on
+ // the new holder's lease, and the holder's own writes still land.
+ const contested=await insert('contested-lease');
+ const leaseOf=async(table,id)=>(await run(`SELECT locked_by FROM ${table} WHERE id=$1`,[id])).rows[0].locked_by;
+ await run("UPDATE documents SET locked_by='wf-extract:new-run',locked_at=now(),attempts=2 WHERE id=$1",[contested.id]);
+ const extracted={id:contested.id,source_revision:contested.source_revision,sha256:'stale-bytes',text:'texto',doc_type:'agenda'};
+ await workflow('wf-extract','Guardar extracción',extracted,{},env,undefined,'old-run');
+ await workflow('wf-extract','Registrar fallo',{error:{message:'stale run failed'}},{'Reclamar documento':contested},env,'Extraer texto en sidecar','old-run');
+ assert.deepEqual((await run('SELECT locked_by,sha256,status::text,attempts,error_message FROM documents WHERE id=$1',[contested.id])).rows[0],
+  {locked_by:'wf-extract:new-run',sha256:null,status:'new',attempts:2,error_message:null});
+ await workflow('wf-extract','Guardar extracción',{...extracted,sha256:'holder-bytes'},{},env,undefined,'new-run');
+ assert.deepEqual((await run('SELECT locked_by,sha256,status::text FROM documents WHERE id=$1',[contested.id])).rows[0],{locked_by:null,sha256:'holder-bytes',status:'extracted'});
+ await run("UPDATE documents SET locked_by='wf-summarize:new-run',locked_at=now() WHERE id=$1",[contested.id]);
+ const chunk={subject_type:'document',subject_id:contested.id,input_sha256:'holder-bytes',model:'test-model',source_revision:contested.source_revision,chunk_index:1,chunk_total:1,title:'Agenda',partial:{tl_dr:'p'},token_count:1,truncated:false,chars_total:5,chars_covered:5};
+ await assert.rejects(()=>workflow('wf-summarize','Guardar fragmento',chunk,{},env,undefined,'old-run'),/Stale/);
+ await workflow('wf-summarize','Guardar fragmento',chunk,{},env,undefined,'new-run');
+ await run('DELETE FROM summary_chunks WHERE subject_id=$1',[contested.id]);
+ await run("UPDATE documents SET locked_by='wf-bills:new-run',locked_at=now() WHERE id=$1",[contested.id]);
+ const billRun=exec=>workflow('wf-bills','Guardar proyectos y sesión',{...contested,doc_type:'agenda',bills:[{numero:'PL-047-2026',titulo:'Por el cual se prueba un lease',stage:'radicado',event_date:'2026-09-30'}],session_date:'2026-09-30',corporation:'plenaria'},{},env,undefined,exec);
+ await billRun('old-run');
+ assert.equal((await run("SELECT count(*)::int n FROM bills WHERE numero='PL-047-2026'")).rows[0].n,0);
+ assert.equal(await leaseOf('documents',contested.id),'wf-bills:new-run');
+ await billRun('new-run');
+ assert.equal((await run("SELECT count(*)::int n FROM bills WHERE numero='PL-047-2026'")).rows[0].n,1);
+ assert.equal(await leaseOf('documents',contested.id),null);
+ // Sweeps expire both lease forms for their own workflow, and nothing else.
+ const sweep=node('wf-extract','Recuperar leases vencidos').query;
+ for(const [lease,age,swept] of [['wf-extract','21 minutes',true],['wf-extract:9','21 minutes',true],['wf-extract:9','1 minute',false],['wf-bills:9','21 minutes',false]]) {
+  await run("UPDATE documents SET locked_by=$2,locked_at=now()-$3::interval WHERE id=$1",[contested.id,lease,age]);
+  await run(sweep);
+  assert.equal(await leaseOf('documents',contested.id),swept?null:lease,`${lease} ${age}`);
+ }
+ await run('DELETE FROM bill_events WHERE document_id=$1',[contested.id]);await run("DELETE FROM bills WHERE numero='PL-047-2026'");
+ await run('DELETE FROM sessions WHERE session_date=$1::date AND agenda_document_id=$2',['2026-09-30',contested.id]);
+ await run('DELETE FROM documents WHERE id=$1',[contested.id]);
+ console.log('per-run leases: stale save, failure, checkpoint and bills rejected; holder writes land; sweeps by workflow');
  // Videos: multiple recordings share the session, irrespective of arrival order.
  const identity=new Function(fs.readFileSync(path.join(root,'n8n/code/session-identity.js'),'utf8')+'\nreturn sessionIdentity;')();
  const video=async(external,title='Plenaria 24 de septiembre de 2026')=>{
-  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url) VALUES($1,'youtube',$2,$3,'https://youtube.com/watch?v=mock') RETURNING *",[body,external,title])).rows[0];
+  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,locked_by,locked_at) VALUES($1,'youtube',$2,$3,'https://youtube.com/watch?v=mock','wf-ingest-video:regression',now()) RETURNING *",[body,external,title])).rows[0];
   await workflow('wf-ingest-video','Guardar transcripción',{...identity(title),body_id:body,title,text:'presupuesto educación',source:'captions'}, {'Reclamar videos pendientes':v});return v;
  };
  const v1=await video('v1');const v2=await video('v2');const ambiguous=await video('ambiguous','Sesión sin fecha');
+ {
+  const title='Plenaria 30 de septiembre de 2026';
+  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,locked_by,locked_at) VALUES($1,'youtube','contested',$2,'https://youtube.com/watch?v=mock','wf-ingest-video:new-run',now()) RETURNING *",[body,title])).rows[0];
+  const save=exec=>workflow('wf-ingest-video','Guardar transcripción',{...identity(title),body_id:body,title,text:'transcripcion',source:'captions'},{'Reclamar videos pendientes':v},env,undefined,exec);
+  const fail=exec=>workflow('wf-ingest-video','Registrar fallo',{error:{message:'stale'}},{'Reclamar videos pendientes':v},env,undefined,exec);
+  const sessions=async()=>(await run("SELECT count(*)::int n FROM sessions WHERE session_date='2026-09-30'")).rows[0].n;
+  await save('old-run');await fail('old-run');
+  assert.deepEqual((await run('SELECT locked_by,transcript,error_message FROM videos WHERE id=$1',[v.id])).rows[0],{locked_by:'wf-ingest-video:new-run',transcript:null,error_message:null});
+  assert.equal(await sessions(),0);
+  await save('new-run');
+  assert.deepEqual((await run('SELECT locked_by,transcript FROM videos WHERE id=$1',[v.id])).rows[0],{locked_by:null,transcript:'transcripcion'});
+  assert.equal(await sessions(),1);
+  await run('DELETE FROM videos WHERE id=$1',[v.id]);await run("DELETE FROM sessions WHERE session_date='2026-09-30'");
+ }
+ // CW-49: an extractor 429 hands the attempt back without opening the YouTube breaker;
+ // YouTube's own throttling, relayed by the extractor as 422, still opens it.
+ {
+  const v=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url) VALUES($1,'youtube','saturated','Plenaria','https://youtube.com/watch?v=mock') RETURNING *",[body])).rows[0];
+  const claimVideo=()=>run("UPDATE videos SET locked_by='wf-ingest-video:regression',locked_at=now(),attempts=2,status='new' WHERE id=$1",[v.id]);
+  const failVideo=(code,message)=>workflow('wf-ingest-video','Registrar fallo',{error:{httpCode:code,message}},{'Reclamar videos pendientes':v},env,'Obtener transcripción');
+  const state=async()=>(await run("SELECT attempts,status::text,locked_by,provider_cooling_down('youtube') AS paused FROM videos WHERE id=$1",[v.id])).rows[0];
+  await run('DELETE FROM provider_state');
+  await claimVideo();await failVideo('429','Extractor is saturated (2/2 transcription jobs)');
+  assert.deepEqual(await state(),{attempts:1,status:'new',locked_by:null,paused:false});
+  await claimVideo();await failVideo('413','Audio is live or longer than 6000 s');
+  assert.deepEqual(await state(),{attempts:2,status:'new',locked_by:null,paused:false});
+  await claimVideo();await failVideo('422','yt-dlp failed: ERROR: HTTP Error 429: Too Many Requests');
+  assert.deepEqual(await state(),{attempts:1,status:'new',locked_by:null,paused:true});
+  await run('DELETE FROM provider_state');await run('DELETE FROM videos WHERE id=$1',[v.id]);
+  console.log('video failure routing: extractor saturation refunded without the YouTube breaker');
+ }
+ // CW-51: the digest collector, with now() pinned so the result does not depend on when
+ // this runs. The window is the 24 hours ending at 06:00 Bogotá on the digest date.
+ {
+  const concejo=(await run("SELECT id FROM bodies WHERE slug='concejo-cartagena'")).rows[0].id;
+  const collect=at=>run(node('wf-digest','Recopilar actividad diaria').query.replace(/now\(\)/g,`'${at}'::timestamptz`));
+  const digestDoc=async(source,published,fields={})=>{
+   const d=await insert(source,concejo);
+   await run("UPDATE documents SET published_at=$2::timestamptz,title=$3,status=$4::document_status,sha256=$5,doc_type=$6 WHERE id=$1",
+    [d.id,published,source,fields.status||'summarized',fields.sha256??`sha-${source}`,fields.doc_type||'acta']);
+   return d;
+  };
+  const current=await digestDoc('current','2026-09-30 18:00-05');
+  await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('document',$1,'sha-current','test-model','Resumen vigente')",[current.id]);
+  const revised=await digestDoc('revised','2026-09-30 07:00-05',{status:'extracted'});
+  await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('document',$1,'sha-of-old-bytes','test-model','Resumen de otro archivo')",[revised.id]);
+  await digestDoc('irrelevant','2026-09-30 12:00-05',{doc_type:'irrelevant'});
+  await digestDoc('duplicate','2026-09-30 12:00-05',{status:'duplicate',sha256:null});
+  await digestDoc('before-window','2026-09-30 05:59-05');
+  await digestDoc('after-window','2026-10-01 06:00-05');
+  const clip=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,transcript,status,published_at) VALUES($1,'youtube','digest-video','Sesion del concejo','https://youtube.com/watch?v=d','transcripcion','summarized','2026-09-30 20:00-05') RETURNING id,transcript_sha256",[concejo])).rows[0];
+  await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('video',$1,$2,'test-model','Resumen del video')",[clip.id,clip.transcript_sha256]);
+  await run('DELETE FROM provider_state');
+  const row=async at=>(await collect(at)).rows.find(r=>r.body_id===concejo);
+  const r=await row('2026-10-01 09:00-05');
+  assert.equal(String(r.digest_date.toISOString?r.digest_date.toISOString().slice(0,10):r.digest_date),'2026-10-01');
+  assert.deepEqual(r.items.map(i=>[i.title,i.type,i.summary]),[
+   ['Sesion del concejo','video','Resumen del video'],['current','acta','Resumen vigente'],['revised','acta',null]]);
+  assert.equal(await row('2026-10-01 05:30-05'),undefined,'nothing before 06:00');
+  await run("INSERT INTO digests(body_id,digest_date,title,tl_dr,items) VALUES($1,'2026-10-01','t','r','[]')",[concejo]);
+  assert.equal(await row('2026-10-01 10:00-05'),undefined,'a body with today\'s digest is not redone');
+  await run("DELETE FROM digests WHERE body_id=$1",[concejo]);
+  await run("INSERT INTO provider_state(provider,consecutive_failures,cooldown_until) VALUES('llm',1,now()+interval '1 hour')");
+  assert.equal(await row('2026-10-01 10:00-05'),undefined,'paused: left for the next hour');
+  await run('DELETE FROM provider_state');
+  assert.equal((await row('2026-10-01 11:00-05')).items.length,3,'retried once the pause lifts');
+  // Retries stop after three failures since 06:00 that were not rate limits, recorded by
+  // the workflow's own Registrar fallo; started_at is then pinned like now() above.
+  const fail=async(at,error)=>{
+   await workflow('wf-digest','Registrar fallo',{error},{'Recopilar actividad diaria':{body_id:concejo}},env,'Validar digest');
+   await run("UPDATE ingestion_runs SET started_at=$1::timestamptz WHERE workflow='wf-digest' AND started_at=finished_at",[at]);
+   await run('DELETE FROM provider_state');
+  };
+  const rejected={message:'Digest sin titulo'}, throttled={message:'429 - Too Many Requests',httpCode:'429'};
+  for(const at of ['2026-09-30 07:00-05','2026-09-30 08:00-05','2026-09-30 09:00-05']) await fail(at,rejected);
+  assert.ok(await row('2026-10-01 07:00-05'),'yesterday\'s failures do not count today');
+  await fail('2026-10-01 06:00-05',rejected);await fail('2026-10-01 07:00-05',rejected);
+  await fail('2026-10-01 08:00-05',throttled);await fail('2026-10-01 09:00-05',throttled);
+  assert.deepEqual((await run("SELECT metadata->>'rate_limited' AS r, count(*)::int AS n FROM ingestion_runs WHERE workflow='wf-digest' AND started_at>='2026-10-01 06:00-05' GROUP BY 1 ORDER BY 1")).rows,
+   [{r:'false',n:2},{r:'true',n:2}]);
+  assert.ok(await row('2026-10-01 10:00-05'),'two failures and two rate limits: still retried');
+  await fail('2026-10-01 10:00-05',rejected);
+  assert.equal(await row('2026-10-01 11:00-05'),undefined,'third failure today: no more retries');
+  assert.equal(await row('2026-10-01 23:00-05'),undefined,'not later in the day either');
+  await run("DELETE FROM ingestion_runs WHERE workflow='wf-digest'");
+  await run("DELETE FROM summaries WHERE subject_id IN (SELECT id FROM documents WHERE body_id=$1) OR subject_id=$2",[concejo,clip.id]);
+  await run('DELETE FROM videos WHERE id=$1',[clip.id]);await run('DELETE FROM documents WHERE body_id=$1',[concejo]);
+  console.log('digest: fixed window, current-file summaries, videos, retried hourly until written or failed three times');
+ }
  const vids=(await run('SELECT id,session_id FROM videos')).rows;
  assert.equal(vids.find(v=>v.id===v1.id).session_id,vids.find(v=>v.id===v2.id).session_id);
  assert.equal(vids.find(v=>v.id===ambiguous.id).session_id,null);
@@ -150,6 +300,21 @@ let client, server, tmp, webProcess;
   const home=await db.getHomeData();assert.equal(home.available,true);assert.equal(home.sources.find(x=>x.slug==='camara').new_count,expected);
   assert(home.activities.some(x=>x.kind==='video'));assert.equal(home.sources.find(x=>x.slug==='concejo-cartagena').new_count,0);
  }
+ // One listing rule for home, body pages and search: text, and not irrelevant.
+ {
+  const listedRow=async(source,status,docType)=>{
+   const d=await insert(source);
+   await run("UPDATE documents SET title='Zanahoria '||$2,raw_text='zanahoria',status=$3::document_status,doc_type=$4,sha256=$2 WHERE id=$1",[d.id,source,status,docType]);
+   return d;
+  };
+  const shown=await listedRow('listed-ok','extracted','acta');
+  for(const [src,status,type] of [['listed-irrelevant','summarized','irrelevant'],['listed-new','new',null],['listed-failed','failed','acta']]) await listedRow(src,status,type);
+  const found=(await db.searchDocuments('zanahoria')).map(x=>x.id);
+  assert.deepEqual(found,[shown.id],'search shows only listed rows');
+  const onBody=(await db.getBody('camara')).documents.filter(x=>/^Zanahoria/.test(x.title)).map(x=>x.id);
+  assert.deepEqual(onBody,[shown.id],'body page shows only listed rows');
+  await run("DELETE FROM documents WHERE source_id LIKE 'listed-%'");
+ }
  // Exercise real HTTP routes from the production build against isolated data.
  if(fs.existsSync(path.join(root,'web/.next/BUILD_ID'))) {
   const probe=http.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));
@@ -171,7 +336,7 @@ let client, server, tmp, webProcess;
  }
  await global.congresoPool.end();
  console.log('UUID lookups, mixed feeds, video search, multiple recordings, session sources, duplicate resolution and cursor-independent counts passed');
- if(process.argv.includes('--n8n')) await isolatedN8n(run,port,body);
+ if(process.argv.includes('--n8n')) {await isolatedN8n(run,port,body);await isolatedExtract(run,body);}
  // Verify the explicit reset preserves schema, roles, history, bodies and another DB.
  await run('CREATE DATABASE n8n');
  const separate=new Client({host:'127.0.0.1',port,user:'postgres',password:'test',database:'n8n'});await separate.connect();
@@ -239,4 +404,68 @@ async function isolatedN8n(run,port,body) {
  assert.equal(calls,1,'full resume only consolidates');
  assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'summarized');
  console.log('isolated n8n: complete, missing-chunk rejection, partial retry and full resume passed with mocked provider');
+}
+
+// CW-45/46/48 inside the real n8n: three claimed documents fail in three different ways in
+// one execution, and only the classifier's 429 may open the LLM pause. The mock plays the
+// extractor (answering per requested file_url, as the real one would after its own
+// download) and the LLM. It also records every path asked of it, which is how this checks
+// that n8n never fetched a document itself.
+async function isolatedExtract(run,body) {
+ await new Promise(r=>server.close(r));
+ const hits={};
+ server=http.createServer((req,res)=>{let data='';req.on('data',c=>data+=c);req.on('end',()=>{
+  hits[req.url]=(hits[req.url]||0)+1;
+  res.setHeader('Content-Type','application/json');
+  if(req.url==='/pdf-text'){
+   const file=new URL(JSON.parse(data).url).pathname;hits[`pdf-text ${file}`]=(hits[`pdf-text ${file}`]||0)+1;
+   if(req.headers['x-api-key']!=='isolated'){res.statusCode=401;res.end('{}');return;}
+   if(file==='/gone.pdf'){res.statusCode=502;res.end(JSON.stringify({detail:'Source returned 503 for https://www.camara.gov.co/gone.pdf'}));return;}
+   if(file==='/scanned.pdf'){res.statusCode=429;res.setHeader('Retry-After','60');res.end(JSON.stringify({detail:'Extractor is saturated (2/2 ocr jobs)'}));return;}
+   if(file==='/complete.pdf'){res.end(JSON.stringify({text:'Acta de la sesion plenaria. '.repeat(30),sha256:'c'.repeat(64),ocr_used:true,page_count:4,bytes_downloaded:4321}));return;}
+   if(file==='/text.pdf'){res.end(JSON.stringify({text:'El texto de esta convocatoria es suficientemente largo para no requerir OCR. '.repeat(12),sha256:'a'.repeat(64),ocr_used:false,page_count:1,bytes_downloaded:1234}));return;}
+  }
+  if(req.url==='/chat/completions'){res.statusCode=429;res.setHeader('Content-Type','application/json');res.end(JSON.stringify({error:{message:'Rate limit reached'}}));return;}
+  res.statusCode=404;res.end();
+ });});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));const mock=`http://127.0.0.1:${server.address().port}`;
+ await run('DELETE FROM provider_state');
+ const doc=async(id,title,file)=>(await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title) VALUES($1,'n8n-extract',$2,'https://source',$3,$4) RETURNING id,source_revision",[body,id,mock+file,title])).rows[0];
+ const gone=await doc('gone','Acta 1 de 2026','/gone.pdf');
+ const scanned=await doc('scanned','Acta 2 de 2026','/scanned.pdf');
+ const unknown=await doc('unknown','Convocatoria a rueda de prensa','/text.pdf');
+ const complete=await doc('complete','Acta 3 de 2026','/complete.pdf');
+ const ids=[gone,scanned,unknown,complete].map(d=>`'${d.id}'::uuid`).join(',');
+ const wf=load('wf-extract');wf.id='cw-isolated-extract';wf.name='Congreso isolated extract regression';wf.active=false;
+ const trigger=wf.nodes.find(n=>n.type==='n8n-nodes-base.scheduleTrigger');trigger.type='n8n-nodes-base.manualTrigger';trigger.typeVersion=1;trigger.parameters={};
+ for(const n of wf.nodes) if(n.type==='n8n-nodes-base.postgres') n.credentials={postgres:{id:'cw-test-pg',name:'Disposable Postgres'}};
+ const claim=wf.nodes.find(n=>n.name==='Reclamar documento');
+ assert(claim.parameters.query.includes("WHERE status = 'new'"));
+ claim.parameters.query=claim.parameters.query.replace("WHERE status = 'new'",`WHERE id IN (${ids}) AND status = 'new'`);
+ fs.writeFileSync(path.join(tmp,'extract.json'),JSON.stringify(wf));
+ const base=['run','--rm','--network','host','--user',`${process.getuid()}:${process.getgid()}`,'-v',`${tmp}:/work`,'-e','N8N_USER_FOLDER=/work','-e','N8N_ENCRYPTION_KEY=isolated-regression-encryption-key','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_BLOCK_ENV_ACCESS_IN_NODE=false','-e','N8N_RUNNERS_ENABLED=false',
+  '-e',`LLM_BASE_URL=${mock}`,'-e','LLM_MODEL=test-model','-e',`EXTRACTOR_URL=${mock}`,'-e','EXTRACTOR_API_KEY=isolated','-e','APP_USER_AGENT=CongresoWatch/test','-e','OCR_TEXT_THRESHOLD=500','n8nio/n8n:2.38.7'];
+ const command=async args=>new Promise((resolve,reject)=>{const child=spawn('docker',[...base,...args]);let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);child.on('exit',code=>{fs.writeFileSync(path.join(tmp,`extract-${args[0].replace(':','-')}.log`),log);if(code)reject(new Error(log.slice(-5000)));else resolve(log);});});
+ await command(['import:workflow','--input=/work/extract.json']);
+ let output='';try{output=await command(['execute','--id=cw-isolated-extract','--rawOutput']);}catch(e){output=e.message;}
+ const row=async d=>(await run("SELECT attempts,status::text,locked_by,round(extract(epoch FROM now()-locked_at)/60)::int AS lease_age_min,error_message FROM documents WHERE id=$1",[d.id])).rows[0];
+ const context=JSON.stringify({hits,gone:await row(gone),scanned:await row(scanned),unknown:await row(unknown),output:output.slice(-3000)});
+ // Every path was actually exercised, so each outcome below is the real node's doing.
+ assert(hits['pdf-text /gone.pdf']>=1&&hits['pdf-text /scanned.pdf']>=1&&hits['pdf-text /text.pdf']>=1&&hits['/chat/completions']>=1,context);
+ assert.deepEqual(Object.keys(hits).filter(k=>k.endsWith('.pdf')&&!k.startsWith('pdf-text ')),[],'n8n fetched a document itself: '+context);
+ const {error_message:goneError,...goneState}=await row(gone);
+ assert.match(goneState.locked_by,/^wf-extract:\d+$/,context);delete goneState.locked_by;
+ assert.deepEqual(goneState,{attempts:1,status:'new',lease_age_min:0},context);
+ assert.match(goneError||'',/503/,context);
+ const {error_message:_s,...scannedState}=await row(scanned);
+ assert.equal(scannedState.locked_by,(await row(gone)).locked_by,'one execution, one lease token');delete scannedState.locked_by;
+ assert.deepEqual(scannedState,{attempts:0,status:'new',lease_age_min:15},context);
+ const {error_message:_u,...unknownState}=await row(unknown);
+ assert.deepEqual(unknownState,{attempts:0,status:'new',locked_by:null,lease_age_min:null},context);
+ assert.equal((await run("SELECT provider_cooling_down('llm') AS p")).rows[0].p,true,context);
+ // The success path stores what the extractor reported, with no n8n-side download or hash.
+ assert.deepEqual((await run('SELECT status::text,sha256,ocr_used,page_count,doc_type,locked_by,attempts,length(raw_text)>0 AS has_text FROM documents WHERE id=$1',[complete.id])).rows[0],
+  {status:'extracted',sha256:'c'.repeat(64),ocr_used:true,page_count:4,doc_type:'acta',locked_by:null,attempts:0,has_text:true},context);
+ await run('DELETE FROM provider_state');await run(`DELETE FROM documents WHERE id IN (${ids})`);
+ console.log('isolated n8n extract: only the extractor fetched documents; source 503 charged, OCR saturation deferred, only the classifier 429 paused the LLM');
 }

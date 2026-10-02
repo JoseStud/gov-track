@@ -1,0 +1,2 @@
+# Test-only dependencies, installed in the Dockerfile's `test` stage and nowhere else.
+pytest==8.3.5

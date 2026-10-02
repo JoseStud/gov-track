@@ -17,7 +17,7 @@ const ITEM = { subject_type: 'document', subject_id: 'id', input_sha256: 'sha',
                token_count: 1, tl_dr: 'x', bullets: [], entities: {} };
 
 const bind = (node, env) =>
-  new Function('$env', '$json', `return (${node.parameters.options.queryReplacement.slice(3, -2)});`)(env, ITEM);
+  new Function('$env', '$json', '$execution', `return (${node.parameters.options.queryReplacement.slice(3, -2)});`)(env, ITEM, { id: '4711' });
 
 let fails = 0;
 const check = (label, cond, detail) => {
