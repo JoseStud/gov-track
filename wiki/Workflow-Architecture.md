@@ -64,7 +64,7 @@ flowchart TD
     Relevance -- no --> Skip[Keep extracted; no summary]
 ```
 
-n8n never downloads the document. It sends the claimed `file_url` to the extractor, which fetches the file once under its download policy (HTTPS, allow-listed hosts, redirects re-checked, `MAX_DOWNLOAD_MB`), hashes the bytes while streaming, reads the text layer and runs OCR only when the text is shorter than `OCR_TEXT_THRESHOLD` (CW-48). An extractor 429 means its OCR slots are full; the row is deferred about five minutes without spending an attempt (CW-46).
+n8n never downloads the document. It sends the claimed `file_url` to the extractor, which fetches the file once under its download policy (HTTPS, allow-listed hosts, redirects re-checked, `MAX_DOWNLOAD_MB`), hashes the bytes while streaming, reads the text layer page by page and OCRs only the pages whose text is shorter than the extractor's `OCR_PAGE_TEXT_THRESHOLD` (CW-48). An extractor 429 means its OCR slots are full; the row is deferred about five minutes without spending an attempt (CW-46).
 
 Regex classification recognizes orders of the day, actas, acuerdos, `P.A.`, ponencias, ordenanzas, and resoluciones. Administrative noise is stopped before summarization.
 

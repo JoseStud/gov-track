@@ -39,7 +39,7 @@
       "onError": "continueErrorOutput",
       "parameters": {
         "mode": "runOnceForEachItem",
-        "jsCode": "// The extractor downloaded the file, hashed its bytes and decided on OCR itself\n// (POST /pdf-text with min_text_chars). Only the title is still read here.\nconst claimed = $('Reclamar documento').item.json;\nconst text = String($json.text || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, source_revision: claimed.source_revision, title: claimed.title, file_url: claimed.file_url, sha256: $json.sha256, text, ocr_used: $json.ocr_used === true, page_count: $json.page_count ?? null, doc_type: docType, needs_classification: !docType } };"
+        "jsCode": "// The extractor downloaded the file, hashed its bytes and decided on OCR itself\n// (POST /pdf-text, page by page against its OCR_PAGE_TEXT_THRESHOLD). Only the title is still read here.\nconst claimed = $('Reclamar documento').item.json;\nconst text = String($json.text || '').trim();\nconst normalized = claimed.title.normalize('NFD').replace(/[\\u0300-\\u036f]/g, '').toUpperCase();\nlet docType = null;\nif (/ORDEN(?:\\s+DEL|\\s+DE)\\s+DIA/.test(normalized)) docType = 'agenda';\nelse if (/\\bACTA\\b/.test(normalized)) docType = 'acta';\nelse if (/PONENCIA/.test(normalized)) docType = 'ponencia';\nelse if (/\\bP\\.?\\s*A\\.?\\s*[-N°º]?\\s*\\d+|PROYECTO\\s+(?:DE\\s+)?(?:LEY|ACUERDO)/.test(normalized)) docType = 'bill';\nelse if (/\\bACUERDO\\s+(?:N°º|NO\\.?|NUMERO)?\\s*\\d+/.test(normalized)) docType = 'acuerdo';\nelse if (/\\bORDENANZA\\b/.test(normalized)) docType = 'ordenanza';\nelse if (/\\bRESOLUCION\\b/.test(normalized)) docType = 'resolucion';\nreturn { json: { id: claimed.id, source_revision: claimed.source_revision, title: claimed.title, file_url: claimed.file_url, sha256: $json.sha256, text, ocr_used: $json.ocr_used === true, page_count: $json.page_count ?? null, doc_type: docType, needs_classification: !docType } };"
       }
     },
     {
@@ -57,7 +57,7 @@
         "sendBody": true,
         "contentType": "raw",
         "rawContentType": "application/json",
-        "body": "={{ JSON.stringify({ url: $json.file_url, min_text_chars: Number($env.OCR_TEXT_THRESHOLD || 500) }) }}",
+        "body": "={{ JSON.stringify({ url: $json.file_url }) }}",
         "options": { "timeout": 900000 }
       }
     },

@@ -51,7 +51,11 @@ app = FastAPI(title="Congreso Watch extractor", version="0.1.0", lifespan=_lifes
 
 class PdfRequest(BaseModel):
     url: HttpUrl
-    min_text_chars: int | None = Field(default=None, ge=0, le=100_000)
+    # A page whose text layer is shorter than this is OCR'd; the rest keep their text.
+    # Unset follows OCR_PAGE_TEXT_THRESHOLD. 0 turns OCR off for any PDF pypdf can parse
+    # (a scan-only one is then a 422); one it cannot parse still goes to OCR.
+    # The old document-wide min_text_chars is ignored if a caller still sends it.
+    min_page_chars: int | None = Field(default=None, ge=0, le=100_000)
     force_ocr: bool = False
 
 
@@ -220,10 +224,32 @@ def _looks_like_pdf(path: Path) -> bool:
         return b"%PDF-" in handle.read(1024)
 
 
-def _extract_pdf(path: Path) -> tuple[str, int]:
+def _extract_pages(path: Path) -> list[str]:
     reader = PdfReader(str(path), strict=False)
-    text = "\n\n".join((page.extract_text() or "").strip() for page in reader.pages).strip()
-    return text, len(reader.pages)
+    return [(page.extract_text() or "").strip() for page in reader.pages]
+
+
+def _join_pages(pages: list[str]) -> str:
+    return "\n\n".join(pages).strip()
+
+
+def _extract_pdf(path: Path) -> tuple[str, int]:
+    pages = _extract_pages(path)
+    return _join_pages(pages), len(pages)
+
+
+def _page_ranges(numbers: list[int]) -> str:
+    """1-based page numbers as ocrmypdf --pages wants them: [1, 2, 3, 7] -> "1-3,7"."""
+    ranges: list[str] = []
+    start = previous = numbers[0]
+    for number in [*numbers[1:], None]:
+        if number is not None and number == previous + 1:
+            previous = number
+            continue
+        ranges.append(str(start) if start == previous else f"{start}-{previous}")
+        if number is not None:
+            start = previous = number
+    return ",".join(ranges)
 
 
 def _tree_bytes(directory: Path) -> int:
@@ -304,20 +330,32 @@ async def _run(
     return stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
 
 
-async def _ocr(source: Path, destination: Path, force: bool = False) -> None:
+async def _ocr(source: Path, destination: Path, force: bool = False, pages: list[int] | None = None) -> None:
     # --skip-text leaves pages that already carry text alone, which is right when OCR is
     # only filling in scanned pages. A caller forcing OCR is saying the text layer itself
     # is wrong (garbled encoding, a bad earlier OCR), and --skip-text returned exactly that
     # layer while reporting ocr_used (CW-50). --force-ocr rasterises every page and reads
     # it again. --redo-ocr would not do: it only replaces hidden OCR text and keeps
     # visible text, which is where a broken font encoding lives.
+    #
+    # `pages` (1-based) limits OCR to those pages and leaves the rest untouched. The
+    # per-page check passes force=True with it: a scan under a typed running header
+    # carries ~100-300 characters of text, and --skip-text would skip it for that.
+    #
+    # --output-type pdf, not the PDF/A default: the conversion rewrites every page, and
+    # on real Concejo PDFs it changed the text layer of pages OCR never touched
+    # ("CARTAGENA DE INDIAS" -> "INDIA S"). Only the text is kept, so --optimize, which
+    # only shrinks the output file, is skipped too.
     await _run(
         "ocrmypdf",
         "--force-ocr" if force else "--skip-text",
+        *(["--pages", _page_ranges(pages)] if pages else []),
         "--deskew",
         "--rotate-pages",
+        "--output-type",
+        "pdf",
         "--optimize",
-        "1",
+        "0",
         "--language",
         "spa+eng",
         str(source),
@@ -405,9 +443,9 @@ async def health() -> dict[str, object]:
 async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
     url = str(payload.url)
     _validate_url(url)
-    threshold = payload.min_text_chars
+    threshold = payload.min_page_chars
     if threshold is None:
-        threshold = int(os.getenv("OCR_TEXT_THRESHOLD", "500"))
+        threshold = int(os.getenv("OCR_PAGE_TEXT_THRESHOLD", "400"))
 
     with tempfile.TemporaryDirectory(prefix="congreso-pdf-") as temp_dir:
         source = Path(temp_dir) / "source.pdf"
@@ -419,18 +457,33 @@ async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
             raise HTTPException(status_code=422, detail="Downloaded file is not a PDF")
 
         try:
-            text, pages = await asyncio.to_thread(_extract_pdf, source)
+            page_texts: list[str] | None = await asyncio.to_thread(_extract_pages, source)
         except Exception:
             # pypdf is stricter than the pdf.js parser n8n used before every document
             # came through here. A PDF it cannot parse goes to OCR, which repairs many,
             # instead of failing outright; if OCR cannot read it either, that is a 422.
-            text, pages = "", 0
+            page_texts = None
 
-        used_ocr = payload.force_ocr or len(text.strip()) < threshold
-        if used_ocr:
+        # Decided page by page, not on the document total: a 123-page acta whose last 60
+        # pages are scanned letters, each under a 305-character typed header, has 217k
+        # characters in all and used to skip OCR entirely.
+        low = [] if page_texts is None else [n for n, t in enumerate(page_texts, 1) if len(t) < threshold]
+        used_ocr = payload.force_ocr or page_texts is None or bool(low)
+        if not used_ocr:
+            text, pages = _join_pages(page_texts), len(page_texts)
+        else:
             async with _job_slot("ocr"):
-                await _guarded(request, _ocr(source, output, force=payload.force_ocr))
-                text, pages = await asyncio.to_thread(_extract_pdf, output)
+                if payload.force_ocr or page_texts is None:
+                    await _guarded(request, _ocr(source, output, force=payload.force_ocr))
+                    text, pages = await asyncio.to_thread(_extract_pdf, output)
+                else:
+                    await _guarded(request, _ocr(source, output, force=True, pages=low))
+                    read = await asyncio.to_thread(_extract_pages, output)
+                    # Pages OCR skipped keep the text read from the original, so a rewrite
+                    # of them by ocrmypdf can never reach the archive.
+                    if len(read) == len(page_texts):
+                        read = [read[n - 1] if n in low else t for n, t in enumerate(page_texts, 1)]
+                    text, pages = _join_pages(read), len(read)
 
         if not text.strip():
             raise HTTPException(status_code=422, detail="PDF produced no text after extraction and OCR")
