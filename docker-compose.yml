@@ -38,7 +38,10 @@ services:
       APP_USER_AGENT: ${APP_USER_AGENT:-CongresoWatch/0.1}
       ALLOWED_DOWNLOAD_HOSTS: ${ALLOWED_DOWNLOAD_HOSTS:-camara.gov.co,secretariasenado.gov.co,asambleadebolivar.gov.co,concejodistritaldecartagena.gov.co,youtube.com,www.youtube.com,youtu.be,googlevideo.com}
       MAX_DOWNLOAD_MB: ${MAX_DOWNLOAD_MB:-100}
-      OCR_TEXT_THRESHOLD: ${OCR_TEXT_THRESHOLD:-500}
+      # A page whose text layer is shorter than this is OCR'd, alone; 0 turns OCR off.
+      OCR_PAGE_TEXT_THRESHOLD: ${OCR_PAGE_TEXT_THRESHOLD:-400}
+      # Legacy, document-wide: only 0 (OCR off) is still honoured; other values log a warning.
+      OCR_TEXT_THRESHOLD: ${OCR_TEXT_THRESHOLD:-}
       WHISPER_MODEL: ${WHISPER_MODEL:-small}
       # Whisper path only (CW-49): bytes yt-dlp may write, and the longest audio accepted.
       # Unset MAX_WHISPER_AUDIO_SECONDS follows WHISPER_TIMEOUT_SECONDS (1500 s -> 6000 s).

@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import html
 import ipaddress
+import logging
 import os
 import re
 import signal
@@ -43,6 +44,11 @@ async def _lifespan(_: FastAPI):
     # Raising here makes uvicorn exit non-zero, so a misconfigured container restarts
     # visibly instead of answering requests.
     _expected_api_key()
+    if os.getenv("OCR_TEXT_THRESHOLD"):
+        logging.getLogger("uvicorn.error").warning(
+            "OCR_TEXT_THRESHOLD is no longer read except as 0 (OCR off); OCR is decided per page "
+            "by OCR_PAGE_TEXT_THRESHOLD (default %d)", _DEFAULT_PAGE_THRESHOLD
+        )
     yield
 
 
@@ -51,7 +57,12 @@ app = FastAPI(title="Congreso Watch extractor", version="0.1.0", lifespan=_lifes
 
 class PdfRequest(BaseModel):
     url: HttpUrl
-    min_text_chars: int | None = Field(default=None, ge=0, le=100_000)
+    # A page whose text layer is shorter than this is OCR'd; the rest keep their text.
+    # Unset follows OCR_PAGE_TEXT_THRESHOLD. 0 turns OCR off for any PDF pypdf can parse
+    # (a scan-only one is then a 422); one it cannot parse still goes to OCR.
+    # Counted without whitespace. The old document-wide min_text_chars is ignored if a
+    # caller still sends it.
+    min_page_chars: int | None = Field(default=None, ge=0, le=100_000)
     force_ocr: bool = False
 
 
@@ -220,10 +231,93 @@ def _looks_like_pdf(path: Path) -> bool:
         return b"%PDF-" in handle.read(1024)
 
 
-def _extract_pdf(path: Path) -> tuple[str, int]:
+def _extract_pages(path: Path, only: set[int] | None = None) -> list[str]:
+    """Text per page; with `only` (1-based), the other pages are left as ""."""
     reader = PdfReader(str(path), strict=False)
-    text = "\n\n".join((page.extract_text() or "").strip() for page in reader.pages).strip()
-    return text, len(reader.pages)
+    return [
+        (page.extract_text() or "").strip() if only is None or n in only else ""
+        for n, page in enumerate(reader.pages, 1)
+    ]
+
+
+def _text_chars(text: str) -> int:
+    # Without whitespace: pypdf pads layout with runs of " \n", which would let a scan
+    # under a spread-out header pass for a page of text.
+    return sum(not c.isspace() for c in text)
+
+
+def _has_image(resources, seen: set[int] | None = None) -> bool:
+    """Whether a page's resources hold an image XObject, directly or inside a form."""
+    seen = set() if seen is None else seen
+    xobjects = resources.get_object().get("/XObject") if resources is not None else None
+    if not xobjects:
+        return False
+    for ref in xobjects.get_object().values():
+        obj = ref.get_object()
+        if id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        subtype = obj.get("/Subtype")
+        if subtype == "/Image" or (subtype == "/Form" and _has_image(obj.get("/Resources"), seen)):
+            return True
+    return False
+
+
+def _read_pdf(path: Path, threshold: int) -> tuple[list[str], set[int]]:
+    """Text per page, and the 1-based pages that need OCR.
+
+    A page needs it when its text is under `threshold` and it holds an image. Without
+    one there is nothing for OCR to read: a blank separator, a "FIN" closing page.
+    """
+    reader = PdfReader(str(path), strict=False)
+    texts: list[str] = []
+    low: set[int] = set()
+    for n, page in enumerate(reader.pages, 1):
+        text = (page.extract_text() or "").strip()
+        texts.append(text)
+        if _text_chars(text) < threshold and _has_image(page.get("/Resources")):
+            low.add(n)
+    return texts, low
+
+
+def _merge_ocr(original: list[str], read: list[str] | None, low: set[int]) -> tuple[list[str], bool]:
+    """Original text per page, except OCR'd pages where OCR read more.
+
+    A short page of real text keeps its exact layer instead of Tesseract's reading of
+    it, and a blank page OCR found nothing on does not mark the document as OCR'd.
+    If OCR failed (`read` is None) or changed the page count, pages can no longer be
+    matched, so the original text stands whole -- never the output's re-encoding of
+    pages OCR did not touch.
+    """
+    if read is None or len(read) != len(original):
+        return original, False
+    merged: list[str] = []
+    used = False
+    for n, text in enumerate(original, 1):
+        if n in low and _text_chars(read[n - 1]) > _text_chars(text):
+            merged.append(read[n - 1])
+            used = True
+        else:
+            merged.append(text)
+    return merged, used
+
+
+def _join_pages(pages: list[str]) -> str:
+    return "\n\n".join(pages).strip()
+
+
+def _page_ranges(numbers: list[int]) -> str:
+    """1-based page numbers as ocrmypdf --pages wants them: [1, 2, 3, 7] -> "1-3,7"."""
+    ranges: list[str] = []
+    start = previous = numbers[0]
+    for number in [*numbers[1:], None]:
+        if number is not None and number == previous + 1:
+            previous = number
+            continue
+        ranges.append(str(start) if start == previous else f"{start}-{previous}")
+        if number is not None:
+            start = previous = number
+    return ",".join(ranges)
 
 
 def _tree_bytes(directory: Path) -> int:
@@ -304,20 +398,32 @@ async def _run(
     return stdout.decode("utf-8", errors="replace"), stderr.decode("utf-8", errors="replace")
 
 
-async def _ocr(source: Path, destination: Path, force: bool = False) -> None:
+async def _ocr(source: Path, destination: Path, force: bool = False, pages: list[int] | None = None) -> None:
     # --skip-text leaves pages that already carry text alone, which is right when OCR is
     # only filling in scanned pages. A caller forcing OCR is saying the text layer itself
     # is wrong (garbled encoding, a bad earlier OCR), and --skip-text returned exactly that
     # layer while reporting ocr_used (CW-50). --force-ocr rasterises every page and reads
     # it again. --redo-ocr would not do: it only replaces hidden OCR text and keeps
     # visible text, which is where a broken font encoding lives.
+    #
+    # `pages` (1-based) limits OCR to those pages and leaves the rest untouched. The
+    # per-page check passes force=True with it: a scan under a typed running header
+    # carries ~100-300 characters of text, and --skip-text would skip it for that.
+    #
+    # --output-type pdf, not the PDF/A default: the conversion rewrites every page, and
+    # on real Concejo PDFs it changed the text layer of pages OCR never touched
+    # ("CARTAGENA DE INDIAS" -> "INDIA S"). Only the text is kept, so --optimize, which
+    # only shrinks the output file, is skipped too.
     await _run(
         "ocrmypdf",
         "--force-ocr" if force else "--skip-text",
+        *(["--pages", _page_ranges(pages)] if pages else []),
         "--deskew",
         "--rotate-pages",
+        "--output-type",
+        "pdf",
         "--optimize",
-        "1",
+        "0",
         "--language",
         "spa+eng",
         str(source),
@@ -401,13 +507,25 @@ async def health() -> dict[str, object]:
     return {"status": "ok", "jobs_active": _jobs_active, "jobs_limit": _JOB_LIMIT}
 
 
+_DEFAULT_PAGE_THRESHOLD = 400
+
+
+def _default_page_threshold() -> int:
+    value = os.getenv("OCR_PAGE_TEXT_THRESHOLD")
+    if value:
+        return int(value)
+    # OCR_TEXT_THRESHOLD was a document total, so its numbers do not carry over to a page;
+    # its 0 meant "OCR off" and still does.
+    return 0 if os.getenv("OCR_TEXT_THRESHOLD") == "0" else _DEFAULT_PAGE_THRESHOLD
+
+
 @app.post("/pdf-text", response_model=PdfResponse, dependencies=[Depends(_require_api_key)])
 async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
     url = str(payload.url)
     _validate_url(url)
-    threshold = payload.min_text_chars
+    threshold = payload.min_page_chars
     if threshold is None:
-        threshold = int(os.getenv("OCR_TEXT_THRESHOLD", "500"))
+        threshold = _default_page_threshold()
 
     with tempfile.TemporaryDirectory(prefix="congreso-pdf-") as temp_dir:
         source = Path(temp_dir) / "source.pdf"
@@ -418,19 +536,38 @@ async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
         if not _looks_like_pdf(source):
             raise HTTPException(status_code=422, detail="Downloaded file is not a PDF")
 
+        low: set[int] = set()
         try:
-            text, pages = await asyncio.to_thread(_extract_pdf, source)
+            page_texts, low = await asyncio.to_thread(_read_pdf, source, threshold)
         except Exception:
             # pypdf is stricter than the pdf.js parser n8n used before every document
             # came through here. A PDF it cannot parse goes to OCR, which repairs many,
             # instead of failing outright; if OCR cannot read it either, that is a 422.
-            text, pages = "", 0
+            page_texts = None
 
-        used_ocr = payload.force_ocr or len(text.strip()) < threshold
-        if used_ocr:
+        # Decided page by page, not on the document total: a 123-page acta whose last 60
+        # pages are scanned letters, each under a 305-character typed header, has 217k
+        # characters in all and used to skip OCR entirely. Those pages are forced, since
+        # --skip-text skips a page for its header.
+        whole = payload.force_ocr or page_texts is None
+        used_ocr = False
+        read: list[str] | None = None
+        if whole or low:
             async with _job_slot("ocr"):
-                await _guarded(request, _ocr(source, output, force=payload.force_ocr))
-                text, pages = await asyncio.to_thread(_extract_pdf, output)
+                try:
+                    pages_arg = None if whole else sorted(low)
+                    await _guarded(request, _ocr(source, output, force=payload.force_ocr or not whole, pages=pages_arg))
+                    read = await asyncio.to_thread(_extract_pages, output, None if whole else low)
+                except Exception:
+                    # The text layer is already read; a page OCR could not process should
+                    # not fail a document that has text of its own.
+                    if whole or not _join_pages(page_texts):
+                        raise
+        if whole:
+            text, pages, used_ocr = _join_pages(read), len(read), True
+        else:
+            merged, used_ocr = _merge_ocr(page_texts, read, low)
+            text, pages = _join_pages(merged), len(merged)
 
         if not text.strip():
             raise HTTPException(status_code=422, detail="PDF produced no text after extraction and OCR")

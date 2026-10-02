@@ -16,26 +16,33 @@ The service does not connect to Postgres. n8n remains responsible for selecting 
 
 ```mermaid
 flowchart TD
-    Request[URL + threshold + force_ocr] --> Validate[Validate HTTPS and host]
+    Request[URL + min_page_chars + force_ocr] --> Validate[Validate HTTPS and host]
     Validate --> Download[Stream to temporary file]
     Download --> Limits{Within byte and redirect limits?}
     Limits -- no --> Reject[4xx/5xx response]
     Limits -- yes --> Magic{Starts like a PDF?}
     Magic -- no --> NotPdf[422 not a PDF]
-    Magic -- yes --> PyPDF[pypdf text extraction]
-    PyPDF -- parse error --> OCR
-    PyPDF --> Short{Text below threshold?}
-    Short -- no --> Forced{force_ocr?}
-    Forced -- no --> Response[Return text and metadata]
-    Forced -- yes --> OCR
-    Short -- yes --> OCR[ocrmypdf + Tesseract spa+eng]
-    OCR --> PyPDF2[Extract OCR text]
+    Magic -- yes --> PyPDF[pypdf text, page by page]
+    PyPDF -- parse error --> OCRAll[ocrmypdf --skip-text, every page]
+    PyPDF --> Forced{force_ocr?}
+    Forced -- yes --> OCRForce[ocrmypdf --force-ocr, every page]
+    Forced -- no --> Short{Any page below threshold?}
+    Short -- no --> Response[Return text and metadata]
+    Short -- yes --> OCRPages[ocrmypdf --force-ocr --pages those pages]
+    OCRPages --> Merge[OCR text for those pages, original text for the rest]
+    OCRAll --> PyPDF2[Extract OCR text]
+    OCRForce --> PyPDF2
     PyPDF2 --> Response
+    Merge --> Response
 ```
 
 The response includes text, original-file hash, OCR usage, page count, and downloaded byte count. Temporary files disappear when the request completes.
 
-OCR runs in one of two modes. When the text layer is merely too short, `ocrmypdf --skip-text` OCRs the pages that have no text and leaves the others alone. When the caller sends `force_ocr: true` it is saying the text layer itself is wrong (a broken font encoding, a bad earlier OCR), so `--force-ocr` rasterises and re-reads every page (CW-50). `--skip-text` used to apply in both cases and returned the bad layer unchanged while reporting `ocr_used: true`. `--redo-ocr` is not used because it keeps visible text, which is where a broken encoding lives.
+The OCR decision is made per page. A page is OCR'd, on its own with `--force-ocr --pages`, when its text layer has fewer than `min_page_chars` non-whitespace characters (default `OCR_PAGE_TEXT_THRESHOLD`, 400) and it holds an image. A short page with no image (a blank separator, a "FIN" page) has nothing for OCR to read and is left alone. An OCR'd page takes the OCR text only when OCR read more than the text layer had, and `ocr_used` is true only when some page did. If page OCR fails, or changes the page count, the document keeps the text layer it already had instead of failing. A document with no text at all still fails. It used to be one document-wide total (`OCR_TEXT_THRESHOLD`, 500), which missed scans inside long documents. In a sample of 44 recent PDFs, the joint Comisiones Económicas acta (123 pages, 217k characters) had 60 scanned letters at the end, and two Concejo ponencias had 15 and 31 scanned pages. Every one of those pages carries a typed running header of 114–306 characters. Pages with real text of their own start around 330 characters. The header is also why these pages are forced: `--skip-text` skips any page that has text at all. A threshold of `0` turns OCR off for every PDF pypdf can parse, and a scan-only PDF then returns 422. The old `OCR_TEXT_THRESHOLD=0` still means OCR off; any other value of it is ignored with a startup warning.
+
+When the caller sends `force_ocr: true` it is saying the text layer itself is wrong (a broken font encoding, a bad earlier OCR), so `--force-ocr` rasterises and re-reads every page (CW-50). A PDF that pypdf cannot parse goes through `--skip-text` on every page, which repairs many. `--redo-ocr` is not used because it keeps visible text, which is where a broken encoding lives.
+
+ocrmypdf writes `--output-type pdf`, not its PDF/A default. The PDF/A conversion re-encodes every page and changed the extracted text of pages OCR never touched ("CARTAGENA DE INDIAS" became "INDIA S"). `--optimize 0` skips recompressing an output file that is never kept.
 
 This is the only place a document is downloaded: `wf-extract` sends every claimed `file_url` here rather than fetching it in n8n (CW-48). The SHA-256 is computed while streaming, so a request never holds the file in memory. A body that does not start like a PDF (an error page served as 200) is refused before it can take an OCR slot, and a PDF that pypdf cannot parse goes to OCR, which repairs many, instead of failing outright. Text extraction is not counted against `EXTRACTOR_MAX_CONCURRENT_JOBS`; only OCR and Whisper are.
 

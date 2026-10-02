@@ -444,7 +444,7 @@ async function isolatedExtract(run,body) {
  claim.parameters.query=claim.parameters.query.replace("WHERE status = 'new'",`WHERE id IN (${ids}) AND status = 'new'`);
  fs.writeFileSync(path.join(tmp,'extract.json'),JSON.stringify(wf));
  const base=['run','--rm','--network','host','--user',`${process.getuid()}:${process.getgid()}`,'-v',`${tmp}:/work`,'-e','N8N_USER_FOLDER=/work','-e','N8N_ENCRYPTION_KEY=isolated-regression-encryption-key','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_BLOCK_ENV_ACCESS_IN_NODE=false','-e','N8N_RUNNERS_ENABLED=false',
-  '-e',`LLM_BASE_URL=${mock}`,'-e','LLM_MODEL=test-model','-e',`EXTRACTOR_URL=${mock}`,'-e','EXTRACTOR_API_KEY=isolated','-e','APP_USER_AGENT=CongresoWatch/test','-e','OCR_TEXT_THRESHOLD=500','n8nio/n8n:2.38.7'];
+  '-e',`LLM_BASE_URL=${mock}`,'-e','LLM_MODEL=test-model','-e',`EXTRACTOR_URL=${mock}`,'-e','EXTRACTOR_API_KEY=isolated','-e','APP_USER_AGENT=CongresoWatch/test','n8nio/n8n:2.38.7'];
  const command=async args=>new Promise((resolve,reject)=>{const child=spawn('docker',[...base,...args]);let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);child.on('exit',code=>{fs.writeFileSync(path.join(tmp,`extract-${args[0].replace(':','-')}.log`),log);if(code)reject(new Error(log.slice(-5000)));else resolve(log);});});
  await command(['import:workflow','--input=/work/extract.json']);
  let output='';try{output=await command(['execute','--id=cw-isolated-extract','--rawOutput']);}catch(e){output=e.message;}

@@ -8,7 +8,6 @@ The workflows in `workflows/` are inactive on import. Import all seven JSON file
 APP_USER_AGENT=CongresoWatch/0.1 (+https://your-domain.example/metodologia; mailto:contact@example.org)
 EXTRACTOR_URL=http://extractor:8099
 EXTRACTOR_API_KEY=use-the-same-secret-as-the-sidecar
-OCR_TEXT_THRESHOLD=500
 
 # Language model. These three are used only while LLM_BASE_URL is empty.
 ANTHROPIC_API_KEY=...
