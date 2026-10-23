@@ -22,6 +22,8 @@ const sessionIdentity = (title, header = '') => {
  const source = `${t}\n${h}`;
  const corporations = new Set();
  if (/\bPLENARIA\b/.test(source)) corporations.add('plenaria');
+ // Both chambers sitting together, chaired by the Senado's president; not a plenaria of either.
+ if (/\bCONGRESO\s+PLENO\b/.test(source)) corporations.add('congreso pleno');
  const ordinals = {PRIMERA:1,SEGUNDA:2,TERCERA:3,CUARTA:4,QUINTA:5,SEXTA:6,SEPTIMA:7,PRIMERO:1,SEGUNDO:2,I:1,II:2,III:3,IV:4,V:5,VI:6,VII:7};
  for (const m of source.matchAll(/\bCOMISION\s+(?:CONSTITUCIONAL\s+)?(PRIMER[AO]|SEGUND[AO]|TERCERA|CUARTA|QUINTA|SEXTA|SEPTIMA|VII|VI|IV|III|II|V|I|[1-7])(?:[ªº°])?\b/g)) corporations.add(`comisión ${ordinals[m[1]] || Number(m[1])}`);
  if (/COMISIONES\s+ECONOMICAS\s+CONJUNTAS/.test(source)) corporations.add('comisiones económicas conjuntas');

@@ -52,10 +52,12 @@ const activitySQL = `
         sm.tl_dr, sm.bullets, sm.entities, sm.metadata AS summary_metadata
  FROM (
    SELECT id, 'document' AS kind, body_id, title, published_at, created_at, doc_type,
-          source_url, file_url, ocr_used, status, sha256 AS hash, search_vector FROM documents
+          source_url, file_url, ocr_used, status, sha256 AS hash, search_vector,
+          NULL::jsonb AS joint_body_ids FROM documents
    UNION ALL
    SELECT id, 'video', body_id, title, published_at, created_at, 'video', source_url,
-          NULL::text, false, status, transcript_sha256, search_vector FROM videos
+          NULL::text, false, status, transcript_sha256, search_vector,
+          metadata->'joint_body_ids' FROM videos
  ) a JOIN bodies b ON b.id = a.body_id
  LEFT JOIN LATERAL (SELECT tl_dr, bullets, entities, metadata FROM summaries
    WHERE subject_type = a.kind AND subject_id = a.id AND input_sha256 = a.hash
@@ -153,9 +155,11 @@ export async function getHomeData(): Promise<{
 export async function getBody(slug: string): Promise<(Body & { documents: Activity[] }) | null> {
   const bodies = await query<Body>(`SELECT * FROM bodies WHERE slug = $1`, [slug]);
   if (!bodies[0]) return null;
+  // A joint session (Congreso pleno, joint or bicameral commissions) is filed under one
+  // chamber and listed under every chamber in its joint_body_ids.
   const documents = await query<Activity>(`${activitySQL}
-    WHERE b.slug = $1 AND ${listed}
-    ORDER BY a.published_at DESC NULLS LAST, a.created_at DESC LIMIT 100`, [slug]);
+    WHERE (b.slug = $1 OR coalesce(a.joint_body_ids ? $2, false)) AND ${listed}
+    ORDER BY a.published_at DESC NULLS LAST, a.created_at DESC LIMIT 100`, [slug, bodies[0].id]);
   return { ...bodies[0], documents };
 }
 

@@ -202,14 +202,101 @@ let client, server, tmp, webProcess;
   assert.deepEqual(await state(),{attempts:2,status:'new',locked_by:null,paused:false});
   await claimVideo();await failVideo('422','yt-dlp failed: ERROR: HTTP Error 429: Too Many Requests');
   assert.deepEqual(await state(),{attempts:1,status:'new',locked_by:null,paused:true});
+  // A broadcast still on air: refunded, and it opens nothing.
+  await run('DELETE FROM provider_state');
+  await claimVideo();await failVideo('409','Video is live, scheduled or still processing; retry once it has finished');
+  assert.deepEqual(await state(),{attempts:1,status:'new',locked_by:null,paused:false});
   await run('DELETE FROM provider_state');await run('DELETE FROM videos WHERE id=$1',[v.id]);
-  console.log('video failure routing: extractor saturation refunded without the YouTube breaker');
+  console.log('video failure routing: extractor saturation and live broadcasts refunded without the YouTube breaker');
+ }
+ // Audit 2026-10-02: once a day wf-ingest-wp reaches back behind its cursor and records
+ // what it recovers there; and 016 decodes the HTML entities already stored in titles.
+ {
+  const concejo=(await run("SELECT id FROM bodies WHERE slug='concejo-cartagena'")).rows[0].id;
+  const cfg={body_id:concejo,source:'wp-audit',base_url:'https://concejodistritaldecartagena.gov.co'};
+  // n8n hands rows on as JSON, so timestamps arrive as ISO strings.
+  const read=async(e=env)=>JSON.parse(JSON.stringify([].concat(await workflow('wf-ingest-wp','Leer cursor',cfg,{},e)).at(-1).rows[0]));
+  const ago=days=>new Date(Date.now()-days*864e5).toISOString();
+  const doc=(id,modified,title='Acta')=>({source_id:id,source_url:'https://source/'+id,file_url:'https://file/'+id,title,published_at:modified,modified_at:modified,metadata:{}});
+  const save=async(cursor,documents,last)=>(await workflow('wf-ingest-wp','Guardar documentos y cursor',{body_id:concejo,source:'wp-audit',documents,
+    last_seen_at:last??cursor.last_seen_at,last_seen_id:null,reconcile:cursor.reconcile,reconcile_from:cursor.modified_after,previous_last_seen_at:cursor.last_seen_at})).rows[0];
+  let cursor=await read();
+  assert.equal(cursor.reconcile,true,'a cursor that never reconciled does so on its first run');
+  assert.ok(Math.abs(new Date(cursor.modified_after)-new Date(ago(30)))<60e3);
+  const twoDays=ago(2);
+  assert.deepEqual(await save(cursor,[doc('w1',twoDays)],twoDays),{discovered:1,inserted:1,recovered:0});
+  cursor=await read();
+  assert.equal(cursor.reconcile,false);
+  assert.equal(cursor.modified_after,cursor.last_seen_at,'an ordinary run starts at the cursor');
+  // A day later the sweep runs again and finds a PDF the feed had not shown when the
+  // cursor passed it.
+  await run("UPDATE source_cursors SET metadata=jsonb_set(metadata,'{last_reconciled_at}',to_jsonb(now()-interval '1 day')) WHERE source='wp-audit'");
+  cursor=await read();
+  assert.equal(cursor.reconcile,true);
+  assert.deepEqual(await save(cursor,[doc('w1',twoDays),doc('w0',ago(5))]),{discovered:1,inserted:1,recovered:1});
+  const meta=(await run("SELECT metadata FROM source_cursors WHERE source='wp-audit'")).rows[0].metadata;
+  assert.equal(meta.last_reconcile.recovered,1);
+  assert.equal((await read()).reconcile,false);
+  // WP_RECONCILE_DAYS=0 never reconciles.
+  await run("UPDATE source_cursors SET metadata='{}' WHERE source='wp-audit'");
+  assert.equal((await read({...env,WP_RECONCILE_DAYS:'0'})).reconcile,false);
+  // 016: stored titles decoded, search index refreshed, nothing re-extracted.
+  const encoded=(await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title,sha256) VALUES($1,'wp-media','ent','https://s','https://f','Plenaria &#8211; Orden &#038; anexos  &#8220;Bolívar&#8221;','keep') RETURNING id,source_revision",[concejo])).rows[0];
+  const m016=fs.readFileSync(path.join(root,'db/migrations/016_decode_document_titles.sql'),'utf8');
+  for(let i=0;i<2;i++) execFileSync('docker',['exec','-i',container,'psql','-v','ON_ERROR_STOP=1','-U','postgres','-d','congreso_watch'],{input:m016,stdio:['pipe','pipe','pipe']});
+  const decoded=(await run("SELECT title,sha256,source_revision,search_vector @@ plainto_tsquery('spanish','anexos') AS indexed FROM documents WHERE id=$1",[encoded.id])).rows[0];
+  assert.deepEqual(decoded,{title:'Plenaria – Orden & anexos “Bolívar”',sha256:'keep',source_revision:encoded.source_revision,indexed:true});
+  await run("DELETE FROM documents WHERE body_id=$1 AND source IN ('wp-audit','wp-media')",[concejo]);await run("DELETE FROM source_cursors WHERE source='wp-audit'");
+  console.log('wp reconcile sweep: daily, reaches behind the cursor, counts recoveries; 016 decodes stored titles');
+ }
+ // Audit 2026-10-02: video discovery from the channel listing. The shipped parser feeds the
+ // shipped save: undated entries get their first-seen time, rejections are logged once,
+ // and a listing that shares no id with the previous run is reported as a gap.
+ {
+  const channel='UCX97c2GWfjPKBY5huL1QqcA',source=`youtube:${channel}`;
+  const feed=new Function('$env',node('wf-ingest-video','Configurar feeds').jsCode)({YOUTUBE_CHANNEL_CONCEJO_CARTAGENA:channel})[0].json.feeds[0];
+  const parse=entries=>new Function('$input','$','$now','$env',node('wf-ingest-video','Interpretar entradas').jsCode)(
+    {all:()=>[{json:{channel_id:channel,entries,listing_ok:true,rss_ok:false,errors:{rss:'RSS returned 500'}}}]},()=>({itemMatching:()=>({json:{feed}})}),undefined,{})[0].json;
+  const save=async entries=>(await workflow('wf-ingest-video','Guardar videos y cursor',parse(entries))).rows[0];
+  const lastRun=async()=>(await run("SELECT status,error_message,metadata FROM ingestion_runs WHERE metadata->>'source'=$1 ORDER BY started_at DESC, id DESC LIMIT 1",[source])).rows[0];
+  const entries=[
+   {id:'cv-rss',title:'Sesión Plenaria del Concejo Distrital de Cartagena',published_at:new Date(Date.now()-864e5).toISOString()},
+   {id:'cv-undated',title:'Sesión Plenaria del Concejo Distrital de Cartagena - Instalación',published_at:null},
+   {id:'cv-programme',title:'Podcast desde el Concejo Distrital de Cartagena',published_at:null},
+  ];
+  assert.deepEqual(await save(entries),{inserted:2,refiled:0,zero_results:false});
+  const undated=(await run("SELECT published_at > now()-interval '1 minute' AS fresh, metadata->>'published_at_source' AS how FROM videos WHERE external_id='cv-undated'")).rows[0];
+  assert.deepEqual(undated,{fresh:true,how:'discovered'});
+  let r=await lastRun();
+  assert.equal(r.status,'success');assert.equal(r.metadata.rejected_items.length,1);assert.equal(r.metadata.listed_ids,undefined,'ids stay off ingestion_runs');
+  assert.equal(r.metadata.rss_ok,false);
+  const cursor=(await run('SELECT metadata FROM source_cursors WHERE source=$1',[source])).rows[0].metadata;
+  assert.deepEqual(cursor.last_run.listed_ids,['cv-rss','cv-undated','cv-programme']);
+  // The next hour lists the same items: nothing new, and the programme is not logged again.
+  assert.deepEqual(await save(entries),{inserted:0,refiled:0,zero_results:false});
+  r=await lastRun();assert.equal(r.status,'success');assert.deepEqual(r.metadata.rejected_items,[]);
+  // Everything the listing holds is new: whatever came in between was never seen.
+  assert.deepEqual(await save([{id:'cv-later',title:'Sesión Plenaria del Concejo Distrital de Cartagena - Clausura',published_at:null}]),{inserted:1,refiled:0,zero_results:false});
+  r=await lastRun();assert.equal(r.status,'gap');
+  const gap=(await run('SELECT last_error,metadata FROM source_cursors WHERE source=$1',[source])).rows[0];
+  assert.match(gap.last_error,/Posible hueco/);assert.equal(gap.metadata.last_gap.previous_listed,3);
+  await run("DELETE FROM videos WHERE external_id LIKE 'cv-%'");await run('DELETE FROM source_cursors WHERE source=$1',[source]);
+  await run("DELETE FROM ingestion_runs WHERE metadata->>'source'=$1",[source]);
+  console.log('video listing: first-seen times, rejections logged once, id-overlap gap check');
+  // A joint session goes into the digest of every chamber it names.
+  const collector=node('wf-digest','Recopilar actividad diaria');
+  const joint=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,published_at,metadata) VALUES($1,'youtube','cv-joint','CONGRESO PLENO ELECCIÓN CONTRALOR','https://youtube.com/watch?v=j','2026-09-30 20:00-05',jsonb_build_object('joint_body_ids',jsonb_build_array($1::text,$2::text))) RETURNING id",[senado,body])).rows[0];
+  await run('DELETE FROM provider_state');
+  const rows=(await run(collector.query.replace(/now\(\)/g,"'2026-10-01 09:00-05'::timestamptz"),params(collector,{},{},env))).rows;
+  for(const id of [senado,body]) assert(rows.find(r=>r.body_id===id)?.items.some(i=>i.title==='CONGRESO PLENO ELECCIÓN CONTRALOR'),'joint video in each chamber digest');
+  await run('DELETE FROM videos WHERE id=$1',[joint.id]);
  }
  // CW-51: the digest collector, with now() pinned so the result does not depend on when
  // this runs. The window is the 24 hours ending at 06:00 Bogotá on the digest date.
  {
   const concejo=(await run("SELECT id FROM bodies WHERE slug='concejo-cartagena'")).rows[0].id;
-  const collect=at=>run(node('wf-digest','Recopilar actividad diaria').query.replace(/now\(\)/g,`'${at}'::timestamptz`));
+  const collector=node('wf-digest','Recopilar actividad diaria');
+  const collect=at=>run(collector.query.replace(/now\(\)/g,`'${at}'::timestamptz`),params(collector,{},{},env));
   const digestDoc=async(source,published,fields={})=>{
    const d=await insert(source,concejo);
    await run("UPDATE documents SET published_at=$2::timestamptz,title=$3,status=$4::document_status,sha256=$5,doc_type=$6 WHERE id=$1",
@@ -263,6 +350,65 @@ let client, server, tmp, webProcess;
   await run('DELETE FROM videos WHERE id=$1',[clip.id]);await run('DELETE FROM documents WHERE body_id=$1',[concejo]);
   console.log('digest: fixed window, current-file summaries, videos, retried hourly until written or failed three times');
  }
+ // 015: free tiers. A per-day quota holds its model until the provider's reset, a retry
+ // hint is a floor, and a claim takes the first model in the list whose breaker is closed.
+ {
+  await run('DELETE FROM provider_state');
+  const state=async p=>(await run("SELECT consecutive_failures AS n, round(extract(epoch FROM cooldown_until-now()))::int AS secs, cooldown_until=((date_trunc('day',now() AT TIME ZONE 'America/Los_Angeles')+interval '1 day 5 minutes') AT TIME ZONE 'America/Los_Angeles') AS at_reset FROM provider_state WHERE provider=$1",[p])).rows[0];
+  const gemini=JSON.stringify({httpCode:'429',message:"Try spacing your requests out using the batching settings under 'Options'",description:'You exceeded your current quota',
+   error:{details:[{violations:[{quotaId:'GenerateRequestsPerDayPerProjectPerModel-FreeTier',quotaValue:'20'}]},{retryDelay:'40s'}]}});
+  await run('SELECT provider_rate_limited($1,$2)',['llm:daily',gemini]);
+  assert.equal((await state('llm:daily')).at_reset,true,'a per-day quota waits for the reset, not the 40s hint');
+  await run('SELECT provider_rate_limited($1,$2)',['llm:hint','{"message":"Please retry in 300.5s."}']);
+  assert.ok(Math.abs((await state('llm:hint')).secs-300)<=2,'a retry hint longer than the backoff wins');
+  await run('SELECT provider_rate_limited($1,$2)',['llm:busy','{"code":503,"message":"This model is currently experiencing high demand."}']);
+  assert.ok(Math.abs((await state('llm:busy')).secs-60)<=2,'no hint: the old one-minute first step');
+  await run('SELECT provider_rate_limited($1,$2)',['llm:busy','{"code":503}']);
+  assert.ok(Math.abs((await state('llm:busy')).secs-120)<=2,'and it still doubles');
+
+  const pick=async m=>(await run('SELECT llm_pick_model($1) AS m',[m])).rows[0].m;
+  await run('DELETE FROM provider_state');
+  assert.equal((await run("SELECT llm_breaker('a','a') AS one, llm_breaker('a,b','b') AS many")).rows[0].one,'llm','one model keeps the llm row');
+  assert.equal((await run("SELECT llm_breaker('a,b','b') AS k")).rows[0].k,'llm:b');
+  assert.equal(await pick('a,b,c'),'a');
+  await run("INSERT INTO provider_state(provider,consecutive_failures,cooldown_until) VALUES('llm:a',1,now()+interval '1 hour')");
+  assert.equal(await pick('a,b,c'),'b','a paused model falls through to the next');
+  await run("INSERT INTO provider_state(provider,consecutive_failures,cooldown_until) VALUES('llm:b',1,now()+interval '1 hour'),('llm:c',1,now()+interval '1 hour')");
+  assert.equal(await pick('a,b,c'),null,'every model paused: nothing to claim with');
+  assert.equal(await pick('a'),'a','the one-model row is llm, not llm:a');
+
+  // The claim itself, inside a transaction so other subjects stay as they were.
+  await run('DELETE FROM provider_state');
+  await run("UPDATE documents SET locked_by=NULL,locked_at=NULL WHERE split_part(locked_by,':',1)='wf-summarize'");
+  const subjects=[];for(const k of ['claim-1','claim-2']){const d=await insert(k);await run("UPDATE documents SET status='extracted',raw_text='texto',sha256=$2,published_at=now() WHERE id=$1",[d.id,`sha-${k}`]);subjects.push(d.id);}
+  const claimNode=node('wf-summarize','Reclamar documento extraído');
+  const fallbacks={...env,LLM_FALLBACK_MODELS:'second, third',LLM_CLAIM_LIMIT:'1'};
+  const claim=async(e,exec)=>{await run('BEGIN');try{return (await run(claimNode.query,params(claimNode,{},{},e,undefined,exec))).rows.filter(r=>subjects.includes(r.subject_id));}finally{await run('ROLLBACK');}};
+  assert.deepEqual((await claim(fallbacks,'a')).map(r=>r.model),['test-model'],'LLM_CLAIM_LIMIT=1 takes one subject, with the first model');
+  await run("INSERT INTO provider_state(provider,consecutive_failures,cooldown_until) VALUES('llm:test-model',1,now()+interval '1 hour')");
+  assert.deepEqual((await claim(fallbacks,'a')).map(r=>r.model),['second'],'primary paused: the claim falls back');
+  assert.equal((await claim(env,'a')).length,2,'without fallbacks the llm row is what counts, and the limit defaults to 3');
+  await run("INSERT INTO summaries(subject_type,subject_id,input_sha256,model,tl_dr) VALUES('document',$1,'sha-claim-1','third','hecho')",[subjects[0]]);
+  assert.deepEqual((await claim({...fallbacks,LLM_CLAIM_LIMIT:'5'},'a')).map(r=>r.subject_id),[subjects[1]],'a summary by any listed model counts as done');
+  await run('DELETE FROM summaries WHERE subject_id=$1',[subjects[0]]);
+  // One run at a time: a live lease held by another execution blocks the claim, a lease
+  // kept only as a failure's retry delay does not.
+  await run("UPDATE documents SET locked_by='wf-summarize:other',locked_at=now(),last_failed_at=NULL WHERE id=$1",[subjects[0]]);
+  assert.equal((await claim(env,'mine')).length,0,'another run is still working');
+  await run("UPDATE documents SET last_failed_at=now() WHERE id=$1",[subjects[0]]);
+  assert.equal((await claim(env,'mine')).length,1,'that run failed and left: only its subject waits');
+
+  // Registrar fallo pauses the model that failed, using the whole error body.
+  await run('DELETE FROM provider_state');
+  await run("UPDATE documents SET locked_by='wf-summarize:regression',locked_at=now(),attempts=1,last_failed_at=NULL WHERE id=$1",[subjects[1]]);
+  const loaded={subject_type:'document',subject_id:subjects[1],source_revision:1,input_sha256:'sha-claim-2',model:'second'};
+  await workflow('wf-summarize','Registrar fallo',{error:JSON.parse(gemini)},{'Cargar fragmentos previos':loaded},fallbacks);
+  assert.equal((await state('llm:second')).at_reset,true,'the fallback model that hit its daily quota waits for the reset');
+  assert.equal(await state('llm:test-model'),undefined,'the primary is untouched');
+  assert.equal((await run('SELECT attempts FROM documents WHERE id=$1',[subjects[1]])).rows[0].attempts,0,'a quota does not cost the subject an attempt');
+  await run('DELETE FROM provider_state');await run(`DELETE FROM documents WHERE id = ANY($1::uuid[])`,[`{${subjects.join(',')}}`]);
+  console.log('free tiers: daily quotas wait for the reset, fallback models, claim limit and one run at a time');
+ }
  const vids=(await run('SELECT id,session_id FROM videos')).rows;
  assert.equal(vids.find(v=>v.id===v1.id).session_id,vids.find(v=>v.id===v2.id).session_id);
  assert.equal(vids.find(v=>v.id===ambiguous.id).session_id,null);
@@ -315,6 +461,13 @@ let client, server, tmp, webProcess;
   assert.deepEqual(onBody,[shown.id],'body page shows only listed rows');
   await run("DELETE FROM documents WHERE source_id LIKE 'listed-%'");
  }
+ // A joint session is filed under one chamber and listed under each in joint_body_ids.
+ {
+  const joint=(await run("INSERT INTO videos(body_id,platform,external_id,title,source_url,transcript,status,metadata) VALUES($1,'youtube','joint-pleno','CONGRESO PLENO ELECCIÓN CONTRALOR','https://youtube.com/watch?v=j','t','extracted',jsonb_build_object('attribution','joint','joint_body_ids',jsonb_build_array($1::text,$2::text))) RETURNING id",[senado,body])).rows[0];
+  for(const slug of ['senado','camara']) assert((await db.getBody(slug)).documents.some(x=>x.id===joint.id),`joint video on ${slug}`);
+  assert(!(await db.getBody('concejo-cartagena')).documents.some(x=>x.id===joint.id));
+  await run('DELETE FROM videos WHERE id=$1',[joint.id]);
+ }
  // Exercise real HTTP routes from the production build against isolated data.
  if(fs.existsSync(path.join(root,'web/.next/BUILD_ID'))) {
   const probe=http.createServer();await new Promise(r=>probe.listen(0,'127.0.0.1',r));
@@ -355,9 +508,9 @@ let client, server, tmp, webProcess;
 })().catch(e=>{console.error(e);process.exitCode=1;}).finally(async()=>{if(webProcess)webProcess.kill();if(server)await new Promise(r=>server.close(r));if(client)await client.end();try{docker(['rm','-f',container]);}catch{}if(tmp)fs.rmSync(tmp,{recursive:true,force:true});});
 
 async function isolatedN8n(run,port,body) {
- let calls=0; let failSecondChunk=false;
+ let calls=0; let failSecondChunk=false; const seen=[];
  server=http.createServer((req,res)=>{let data='';req.on('data',c=>data+=c);req.on('end',()=>{
-  calls++;const request=JSON.parse(data); const fail = failSecondChunk && request.messages.some(m=>/Fragmento 2\/2/.test(m.content));
+  calls++;const request=JSON.parse(data);seen.push({at:Date.now(),model:request.model}); const fail = failSecondChunk && request.messages.some(m=>/Fragmento 2\/2/.test(m.content));
   res.setHeader('Content-Type','application/json');if(fail){res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:'broken JSON'}}]}));return;}
   res.end(JSON.stringify({choices:[{finish_reason:'stop',message:{content:JSON.stringify({tl_dr:'Mock complete summary',temas:['Tema'],decisiones:[],votaciones:[],proyectos_mencionados:[],citaciones:[],personas:[]})}}],usage:{prompt_tokens:1,completion_tokens:1}}));
  });});
@@ -372,7 +525,7 @@ async function isolatedN8n(run,port,body) {
  const claim=wf.nodes.find(n=>n.name==='Reclamar documento extraído');claim.parameters.query=claim.parameters.query.replace("WHERE d.status = 'extracted'",`WHERE d.id = '${d.id}'::uuid AND d.status = 'extracted'`);
  fs.writeFileSync(path.join(tmp,'workflow.json'),JSON.stringify(wf));
  fs.writeFileSync(path.join(tmp,'credentials.json'),JSON.stringify([{id:'cw-test-pg',name:'Disposable Postgres',type:'postgres',data:{host:'127.0.0.1',port,database:'congreso_watch',user:'postgres',password:'test',ssl:'disable'}}]));
- const base=['run','--rm','--network','host','--user',`${process.getuid()}:${process.getgid()}`,'-v',`${tmp}:/work`,'-e','N8N_USER_FOLDER=/work','-e','N8N_ENCRYPTION_KEY=isolated-regression-encryption-key','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_BLOCK_ENV_ACCESS_IN_NODE=false','-e','N8N_RUNNERS_ENABLED=false','-e',`LLM_BASE_URL=http://127.0.0.1:${mockPort}`,'-e','LLM_MODEL=test-model','n8nio/n8n:2.38.7'];
+ const base=['run','--rm','--network','host','--user',`${process.getuid()}:${process.getgid()}`,'-v',`${tmp}:/work`,'-e','N8N_USER_FOLDER=/work','-e','N8N_ENCRYPTION_KEY=isolated-regression-encryption-key','-e','N8N_DIAGNOSTICS_ENABLED=false','-e','N8N_BLOCK_ENV_ACCESS_IN_NODE=false','-e','N8N_RUNNERS_ENABLED=false','-e',`LLM_BASE_URL=http://127.0.0.1:${mockPort}`,'-e','LLM_MODEL=test-model','-e','LLM_FALLBACK_MODELS=fallback-model','-e','LLM_REQUEST_INTERVAL_MS=1500','n8nio/n8n:2.38.7'];
  const command=async args=>new Promise((resolve,reject)=>{const child=spawn('docker',[...base,...args]);let log='';child.stdout.on('data',c=>log+=c);child.stderr.on('data',c=>log+=c);child.on('exit',code=>{fs.writeFileSync(path.join(tmp,`${args[0].replace(':','-')}.log`),log);if(code)reject(new Error(log.slice(-5000)));else resolve(log);});});
  await command(['import:credentials','--input=/work/credentials.json']);
  await command(['import:workflow','--input=/work/workflow.json']);
@@ -380,6 +533,7 @@ async function isolatedN8n(run,port,body) {
  assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'summarized',output.slice(-4000));
  assert.equal((await run('SELECT tl_dr FROM summaries WHERE subject_id=$1',[d.id])).rows[0].tl_dr,'Mock complete summary');
  assert.equal(calls,3,'two chunks plus consolidation');
+ assert.ok(seen[1].at-seen[0].at>=1400,`LLM_REQUEST_INTERVAL_MS spaces the two chunk calls (${seen[1].at-seen[0].at} ms)`);
  assert.equal((await run('SELECT count(*)::int n FROM summary_chunks WHERE subject_id=$1',[d.id])).rows[0].n,0);
  // Fail chunk two: the successful checkpoint remains, and reduce is never called.
  await run('DELETE FROM summaries WHERE subject_id=$1',[d.id]);
@@ -403,7 +557,15 @@ async function isolatedN8n(run,port,body) {
  calls=0;await command(['execute','--id=cw-isolated-summary','--rawOutput']);
  assert.equal(calls,1,'full resume only consolidates');
  assert.equal((await run('SELECT status FROM documents WHERE id=$1',[d.id])).rows[0].status,'summarized');
- console.log('isolated n8n: complete, missing-chunk rejection, partial retry and full resume passed with mocked provider');
+ // The primary model paused: the whole run, and the summary's attribution, use the fallback.
+ await run('DELETE FROM summaries WHERE subject_id=$1',[d.id]);
+ await run("UPDATE documents SET status='extracted',locked_at=NULL,locked_by=NULL WHERE id=$1",[d.id]);
+ await run("INSERT INTO provider_state(provider,consecutive_failures,cooldown_until) VALUES('llm:test-model',1,now()+interval '1 hour') ON CONFLICT (provider) DO UPDATE SET cooldown_until=EXCLUDED.cooldown_until");
+ seen.length=0;await command(['execute','--id=cw-isolated-summary','--rawOutput']);
+ assert.deepEqual([...new Set(seen.map(c=>c.model))],['fallback-model'],'every call of the run goes to the fallback');
+ assert.equal((await run('SELECT model FROM summaries WHERE subject_id=$1',[d.id])).rows[0].model,'fallback-model');
+ await run('DELETE FROM provider_state');
+ console.log('isolated n8n: complete, missing-chunk rejection, partial retry, full resume, request spacing and fallback model passed with mocked provider');
 }
 
 // CW-45/46/48 inside the real n8n: three claimed documents fail in three different ways in

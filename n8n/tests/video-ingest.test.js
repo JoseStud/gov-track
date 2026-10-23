@@ -3,7 +3,7 @@
 // filter at discovery (CW-28), checked against fixtures/video-titles.txt. Also the guard
 // on the transcription claim (CW-44).
 //
-// Runs the shipped `jsCode` of `Configurar feeds` and `Interpretar entradas RSS` against
+// Runs the shipped `jsCode` of `Configurar feeds` and `Interpretar entradas` against
 // real titles. The titles below are copied verbatim from Canal Congreso Colombia
 // (UCJfKMFp7dtO8mpHT56X0kJQ, /streams tab and RSS, 2026-09-26), from CW-26 in
 // open-issues.md, and from the Cámara and Concejo channels as already stored in `videos`.
@@ -78,22 +78,26 @@ console.log('Configurar feeds');
         feeds[0].fallback_body_id === BODY.senado && feeds[0].title_bodies.length === 2);
 }
 
-// ---- Interpretar entradas RSS ----------------------------------------------------------
-const xmlEscape = s => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-const rss = titles => `<?xml version="1.0"?><feed><title>Canal</title>${titles.map((t, i) =>
-  `<entry><id>yt:video:v${i}</id><yt:videoId>v${i}</yt:videoId><title>${xmlEscape(t)}</title>` +
-  `<published>2026-09-${String(10 + (i % 15)).padStart(2, '0')}T15:00:00+00:00</published></entry>`).join('')}</feed>`;
+// ---- Interpretar entradas ---------------------------------------------------------------
+// What the extractor's /channel-videos answers: entries in listing order, each with the
+// RSS time when the feed still holds it. Here every entry has one, as RSS used to give.
+const answer = titles => ({ channel_id: 'UC', listing_ok: true, rss_ok: true, errors: {},
+  entries: titles.map((t, i) => ({ id: `v${i}`, title: t, duration: 3600,
+    published_at: `2026-09-${String(10 + (i % 15)).padStart(2, '0')}T15:00:00+00:00` })) });
+// The parser reads the clock for its age limit; pin it so the outcome does not depend on
+// the day this runs.
+const NOW = Date.parse('2026-09-26T12:00:00Z');
 
-// feedsWithTitles: [[feed, [titles]], ...] -> the node's output items
-const runParse = feedsWithTitles => {
-  const code = node('Interpretar entradas RSS').parameters.jsCode;
-  const items = feedsWithTitles.map(([, titles]) => ({ json: { rss: rss(titles) } }));
+// feedsWithTitles: [[feed, [titles] | answer], ...] -> the node's output items
+const runParse = (feedsWithTitles, env = {}, now = NOW) => {
+  const code = node('Interpretar entradas').parameters.jsCode;
+  const items = feedsWithTitles.map(([, titles]) => ({ json: Array.isArray(titles) ? answer(titles) : titles }));
   const $input = { all: () => items };
   const $ = name => {
     if (name !== 'Separar feeds') throw new Error(`unexpected node reference ${name}`);
     return { itemMatching: i => ({ json: { feed: feedsWithTitles[i][0] } }) };
   };
-  return new Function('$input', '$', code)($input, $);
+  return new Function('$input', '$', '$now', '$env', code)($input, $, { toMillis: () => now }, env);
 };
 
 const feeds = runFeeds({ YOUTUBE_CHANNEL_CONGRESO: CONGRESO, YOUTUBE_CHANNEL_CAMARA: CAMARA_CH,
@@ -150,7 +154,8 @@ console.log('\nTitle -> body, single-body channels');
     'COMISIONES ECONÓMICAS CONJUNTAS  SENADO Y CÁMARA DE REPRESENTANTES  14 de Septiembre de  2026',
   ]);
   const [a, b, c] = Object.values(out);
-  check('Cámara channel, no body named -> Cámara (channel fallback)', a.body_id === BODY.camara && a.metadata.attribution === 'channel');
+  // "Conjuntas" names both chambers by definition: joint, under the channel's own body.
+  check('Cámara channel, joint commission -> Cámara (joint)', a.body_id === BODY.camara && a.metadata.attribution === 'joint');
   check('Cámara channel, Cámara named -> Cámara (title)', b.body_id === BODY.camara && b.metadata.attribution === 'title');
   check('Cámara channel, joint title -> the channel\'s own body', c.body_id === BODY.camara && c.metadata.attribution === 'joint');
 }
@@ -164,13 +169,13 @@ console.log('\nTitle -> body, single-body channels');
         vals.map(v => NAME[v.body_id]).join());
 }
 
-console.log('\nRSS handling and the per-feed record (CW-27)');
+console.log('\nChannel listing and the per-feed record (CW-27)');
 {
   const out = runParse([[shared, ['Audiencia "Minería criminal" & PLENARIA DEL SENADO', 'COMISIÓN ORDENAMIENTO TERRITORIAL   - 23 de Septiembre de  2026']],
                         [camaraFeed, ['Plenaria Cámara 1']]]);
   check('one item per feed, not per video', out.length === 2, out.length);
   const [a, b] = out.map(o => o.json);
-  check('entities decoded', a.videos[0].title === 'Audiencia "Minería criminal" & PLENARIA DEL SENADO', a.videos[0].title);
+  check('titles pass through as plain text', a.videos[0].title === 'Audiencia "Minería criminal" & PLENARIA DEL SENADO', a.videos[0].title);
   check('paired back to its own feed', out[0].pairedItem.item === 0 && out[1].pairedItem.item === 1);
   check('watch URL built from the video id', b.videos[0].source_url === 'https://www.youtube.com/watch?v=v0');
   check('cursor source is youtube:<channel>', a.source === `youtube:${CONGRESO}` && b.source === `youtube:${CAMARA_CH}`);
@@ -190,7 +195,7 @@ console.log('\nRSS handling and the per-feed record (CW-27)');
   check('a feed with entries is not a zero result', a.zero_results === false && b.zero_results === false);
 }
 {
-  // CW-29: the Asamblea de Bolívar channel, measured: 200 OK and no <entry> at all.
+  // CW-29: the Asamblea de Bolívar channel, measured: no uploads at all.
   const bolivar = runFeeds({ YOUTUBE_CHANNEL_ASAMBLEA_BOLIVAR: 'UCX3zzBbab5HVCRXhLO1fzQg' })[0];
   const [out] = runParse([[bolivar, []]]);
   check('empty feed still yields its record', Boolean(out));
@@ -201,6 +206,57 @@ console.log('\nRSS handling and the per-feed record (CW-27)');
   // A feed that only returned rejected items is working, not silent.
   const [out] = runParse([[shared, ['FORO VÍA AL LLANO - UNA CONEXIÓN ESTRATÉGICA PARA COLOMBIA - 16 DE SEPTIEMBRE DE 2026']]]);
   check('all-rejected feed is not a zero result', out.json.zero_results === false && out.json.videos.length === 0);
+}
+
+console.log('\nListing beyond RSS (audit 2026-10-02)');
+{
+  // Real entries from /channel-videos on 2026-10-02: Canal Congreso with an RSS time, the
+  // Cámara's channel (RSS 404/500, so no times), and a title with no date at all.
+  const listed = { channel_id: 'UC', listing_ok: true, rss_ok: false, errors: { rss: 'RSS returned 500' }, entries: [
+    { id: 'aPTCTJc73Qw', title: 'PLENARIA  DEL SENADO DE LA REPÚBLICA - 30 DE SEPTIEMBRE DE 2026', published_at: '2026-10-01T12:18:00+00:00' },
+    { id: 'QrnlYT-RMVI', title: 'Plenaria Cámara de Representantes: Proyectos de Ley  - 30/09/2026', published_at: null },
+    { id: 'rYWVYn8AjrM', title: 'COMISIÓN PRIMERA DE CÁMARA - 01 OCTUBRE DE 2026', published_at: null },
+    { id: '1UhFX-zUWQo', title: 'OCT 01 2026 - SESIÓN DIÁLOGOS LEGISLATIVOS DEL SENADO', published_at: null },
+    { id: 'nodate0001', title: 'Sesión Plenaria del Senado - Instalación', published_at: null },
+    { id: 'future0001', title: 'PLENARIA DEL SENADO - 30 DE OCTUBRE DE 2026', published_at: null },
+    { id: 'old0000001', title: 'Plenaria Cámara de Representantes: Proyectos de Ley  - 26/08/2026', published_at: null },
+    { id: 'oldrss0001', title: 'PLENARIA DEL SENADO - 20 DE AGOSTO DE 2026', published_at: '2026-08-21T03:00:00+00:00' },
+    { id: 'abbrmonth1', title: 'Instalación del 2do período de Sesiones ordinarias del Senado-Jun 1 de 2026', published_at: null },
+    { id: 'programme1', title: '#NCR Emisión Jueves 1 de octubre del 2026', published_at: null },
+  ] };
+  const [out] = runParse([[shared, listed]], {}, Date.parse('2026-10-02T06:00:00Z'));
+  const by = Object.fromEntries(out.json.videos.map(v => [v.external_id, v]));
+  check('RSS time is used when the feed has one', by.aPTCTJc73Qw.published_at === '2026-10-01T12:18:00+00:00' &&
+        by.aPTCTJc73Qw.metadata.published_at_source === 'rss');
+  check('otherwise the date the title names (dd/mm/yyyy)', by['QrnlYT-RMVI'].published_at === '2026-09-30T12:00:00-05:00' &&
+        by['QrnlYT-RMVI'].metadata.published_at_source === 'title', by['QrnlYT-RMVI'].published_at);
+  check('otherwise the date the title names (dd MONTH yyyy without "de")', by.rYWVYn8AjrM.published_at === '2026-10-01T12:00:00-05:00', by.rYWVYn8AjrM.published_at);
+  check('otherwise the date the title names (OCT 01 2026)', by['1UhFX-zUWQo'].published_at === '2026-10-01T12:00:00-05:00', by['1UhFX-zUWQo'].published_at);
+  check('no date at all: NULL, which the save turns into first-seen time',
+        by.nodate0001.published_at === null && by.nodate0001.metadata.published_at_source === 'discovered');
+  check('a title dated in the future is not taken as a publication time',
+        by.future0001 && by.future0001.published_at === null && by.future0001.metadata.published_at_source === 'discovered');
+  const reasons = Object.fromEntries(out.json.rejected.map(r => [r.external_id, r.reason]));
+  check('older than YOUTUBE_MAX_AGE_DAYS (30) by its title -> too_old', reasons.old0000001 === 'too_old', reasons.old0000001);
+  check('older than the limit by its RSS time -> too_old', reasons.oldrss0001 === 'too_old', reasons.oldrss0001);
+  check('abbreviated month glued to the title ("…Cartagena-Jun 1 de 2026") is still a date', reasons.abbrmonth1 === 'too_old', reasons.abbrmonth1);
+  check('programmes are still rejected as programmes', reasons.programme1 === 'programme');
+  check('every listed id is recorded for the next run\'s gap check', out.json.run.listed_ids.length === listed.entries.length &&
+        out.json.run.listed_ids[0] === 'aPTCTJc73Qw');
+  check('a broken RSS feed is recorded, not fatal', out.json.run.rss_ok === false && out.json.run.listing_ok === true &&
+        out.json.run.errors.rss === 'RSS returned 500' && out.json.zero_results === false);
+  const [wide] = runParse([[shared, listed]], { YOUTUBE_MAX_AGE_DAYS: '60' }, Date.parse('2026-10-02T06:00:00Z'));
+  check('YOUTUBE_MAX_AGE_DAYS widens the window', wide.json.videos.some(v => v.external_id === 'old0000001'));
+  const [empty] = runParse([[shared, { entries: [], listing_ok: true, rss_ok: true, errors: {} }]]);
+  check('an empty listing is the zero-result alarm', empty.json.zero_results === true && empty.json.run.listed_ids.length === 0);
+}
+{
+  const list = node('Listar videos del canal').parameters;
+  check('listing goes through the extractor, with its key', list.method === 'POST' && /\/channel-videos'/.test(list.url) &&
+        list.headerParameters.parameters.some(h => h.name === 'x-api-key'));
+  const body = env => JSON.parse(new Function('$json', '$env', `return (${list.body.slice(3, -2)});`)({ feed: { channel_id: CONGRESO } }, env));
+  check('asks for 100 entries by default, YOUTUBE_LIST_LIMIT overrides',
+        body({}).limit === 100 && body({ YOUTUBE_LIST_LIMIT: '250' }).limit === 250 && body({}).channel_id === CONGRESO);
 }
 
 // ---- relevance filter (CW-28) ---------------------------------------------------------
@@ -230,7 +286,9 @@ for (const channel of Object.keys(FEED_FOR)) {
 }
 console.log(`       Canal Congreso /streams buckets: ${JSON.stringify(buckets)}`);
 check('Canal Congreso: exactly one live signal', buckets['-live'] === 1);
-check('Canal Congreso: every English dub rejected (20 of the 60)', buckets['-english'] === 20, buckets['-english']);
+// These 20 are machine-translated titles of Spanish sessions (yt-dlp without lang=es),
+// not dubs; the listing now asks for Spanish. An English title is still not filed.
+check('Canal Congreso: every machine-translated title rejected (20 of the 60)', buckets['-english'] === 20, buckets['-english']);
 check('Canal Congreso: no English title is ingested',
       fixture.filter(r => r.channel === 'CONGRESO' && /\b(COMMISSION|COMMITTEES|PLENARY|SENATE)\b/.test(r.title)).every(r => r.expected === '-english'));
 
@@ -246,6 +304,18 @@ const VARIANTS = [
   ['HOUSE OF REPRESENTATIVES PLENARY SESSION - SEPTEMBER 15, 2026', shared, '-english'],
   ['Before the Plenary Session - September 23, 2026', shared, '-english'],
   ['SESION PLENARIA DEL SENADO - 23 DE SEPTIEMBRE', shared, 'senado'],     // unaccented
+  // Sessions of both chambers that name neither (2026-10-02 listings): filed as joint.
+  ['CONGRESO PLENO ELECCIÓN CONTRALOR (A) GENERAL DE LA REPÚBLICA  12 de Agosto de 2026', shared, 'senado+joint'],
+  ['CONGRESO PLENO ELECCIÓN MAGISTRADOS CONSEJO NACIONAL ELECTORAL  25 de Agosto de 2026', shared, 'senado+joint'],
+  ['CONGRESO PLENO - 7 AGOSTO', shared, 'senado+joint'],
+  ['Congreso Pleno: Elección Magistrados Consejo Nal. Electoral - 25/08/2026', camaraFeed, 'camara+joint'],
+  ['COMISIONES PRIMERAS CONJUNTAS -- Junio 02  de 2026.', shared, 'senado+joint'],
+  ['COMISION ACCIDENTAL BICAMERAL DAMNIFICADOS POR EL TERREMOTO 15 de Septiembre de 2026', shared, 'senado+joint'],
+  // The Concejo channel carries no national body; "conjuntas" there changes nothing.
+  ['Sesiones conjuntas de las comisiones del Concejo de Cartagena', concejoFeed, 'concejo'],
+  // Still not sessions, and still nameless.
+  ['TRANSMISIÓN 20 DE JULIO 2026 - INSTALACIÓN CONGRESO DE LA REPÚBLICA 2026 - 2030', shared, '-not_session'],
+  ['AUDIENCIA PÚBLICA  SIERRA NEVADA DE SANTA MARTA - 01 OCTUBRE DE 2026', shared, '-unattributed'],
   ['Sesión plenaria del Senado - 23 de septiembre', shared, 'senado'],
   ['COMISION PRIMERA DE CAMARA - 24 de Septiembre', shared, 'camara'],
   ['Comisión primera de Cámara - 24 de septiembre', shared, 'camara'],  // NFD accents
@@ -278,11 +348,12 @@ console.log('\nWiring');
 {
   const conns = wf.connections;
   const targets = (from, output = 0) => (conns[from]?.main?.[output] || []).map(c => c.node);
-  check('RSS success -> parser', targets('Descargar YouTube RSS').join() === 'Interpretar entradas RSS');
-  check('RSS failure -> Registrar fallo de feed (one dead channel no longer ends the run)',
-        node('Descargar YouTube RSS').onError === 'continueErrorOutput' &&
-        targets('Descargar YouTube RSS', 1).join() === 'Registrar fallo de feed');
-  check('parser -> Guardar videos y cursor', targets('Interpretar entradas RSS').join() === 'Guardar videos y cursor');
+  check('listing success -> parser', targets('Listar videos del canal').join() === 'Interpretar entradas');
+  check('listing failure -> Registrar fallo de feed (one dead channel no longer ends the run)',
+        node('Listar videos del canal').onError === 'continueErrorOutput' &&
+        targets('Listar videos del canal', 1).join() === 'Registrar fallo de feed');
+  check('parser -> Guardar videos y cursor', targets('Interpretar entradas').join() === 'Guardar videos y cursor');
+  check('n8n no longer reads YouTube RSS itself', !JSON.stringify(wf).includes('feeds/videos.xml'));
   check('save failure -> Registrar fallo de feed', node('Guardar videos y cursor').onError === 'continueErrorOutput' &&
         targets('Guardar videos y cursor', 1).join() === 'Registrar fallo de feed');
   check('the old per-video insert node is gone', !wf.nodes.some(n => n.name === 'Insertar videos nuevos'));
@@ -374,6 +445,12 @@ console.log('\nTranscript failure routing (CW-49)');
         outcome(T, { httpCode: '422', message: "yt-dlp failed: Sign in to confirm you're not a bot" }) === 'youtube');
   check('too long for Whisper (413) -> failure',
         outcome(T, { httpCode: '413', message: 'Audio is live or longer than 6000 s' }) === 'failure');
+  // A plenary is in the feed from the moment it goes live and runs for hours; counting
+  // those hours as attempts failed it for good before it ended.
+  check('still live (409) -> handed back like saturation, not the YouTube breaker',
+        outcome(T, { httpCode: '409', message: '409 - {"detail":"Video is live, scheduled or still processing; retry once it has finished"}' }) === 'saturated');
+  check('409 from a later node -> failure',
+        outcome('Guardar transcripción', { httpCode: '409', message: 'conflict' }) === 'failure');
   check('rate-limit wording from a later node -> failure',
         outcome('Guardar transcripción', { message: 'rate limit' }) === 'failure' &&
         outcome('Identificar sesión de video', { message: 'Too Many Requests' }) === 'failure');

@@ -76,6 +76,7 @@ export function labelDocType(value: string | null): string {
     acuerdo: "Acuerdo",
     ordenanza: "Ordenanza",
     resolucion: "Resolución",
+    votacion: "Asistencia y votaciones",
     irrelevant: "Otro",
   };
   return value ? labels[value] ?? value : "Documento";
