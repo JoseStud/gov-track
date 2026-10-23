@@ -85,6 +85,16 @@ for (const f of files) {
     check('same user prompt on both providers', a.usr === g.usr);
     check('same max_tokens and temperature', a.max === g.max && a.temp === g.temp,
           `${a.max}/${a.temp} vs ${g.max}/${g.temp}`);
+
+    // LLM_REASONING_EFFORT reaches OpenAI-path bodies only. Gemini 3 thinks by default and its
+    // thinking counts against max_tokens; Anthropic has no such field and would reject it.
+    const effortOf = (env) => JSON.parse(evalExpr(p.body, { ...env, LLM_REASONING_EFFORT: 'low' })).reasoning_effort;
+    check('effort: sent on the OpenAI path', effortOf(ENVS.groq) === 'low');
+    check('effort: absent on the Anthropic path', effortOf(ENVS.anthropic) === undefined);
+    check('effort: absent when unset', JSON.parse(evalExpr(p.body, ENVS.groq)).reasoning_effort === undefined);
+    if (node.name === 'Clasificar título económico')
+      check('effort: not sent to a separate classifier endpoint', effortOf({ ...ENVS.groq,
+        LLM_CLASSIFIER_BASE_URL: 'http://host.docker.internal:5001/v1', LLM_CLASSIFIER_MODEL: 'k' }) === undefined);
   }
 }
 console.log(failures ? `\n${failures} FAILURES` : '\nall checks passed');

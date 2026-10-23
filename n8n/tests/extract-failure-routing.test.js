@@ -86,8 +86,9 @@ check('OCR timeout -> failure', outcome(OCR, { message: 'timeout of 900000ms exc
 console.log('\n== the other bound parameters are unchanged');
 {
   const p = bind(CLASSIFIER, http(429, 'slow down'));
-  check('seven parameters', p.length === 7, p.length);
-  check('lease token last', p[6] === 'wf-extract:4711', p[6]);
+  check('eight parameters', p.length === 8, p.length);
+  check('lease token seventh', p[6] === 'wf-extract:4711', p[6]);
+  check('whole error last, for the breaker', typeof p[7] === 'string' && p[7].startsWith('{'), p[7]);
   check('id from the claim', p[0] === CLAIM.id, p[0]);
   check('message carried', p[1] === 'slow down', p[1]);
   check('provider key stays at index 3', p[3] === 'llm', p[3]);
@@ -106,9 +107,9 @@ console.log('\n== the query');
   check('no comment names a parameter by number', comments.every(l => !/\$\d/.test(l)),
         comments.filter(l => /\$\d/.test(l)).join(' | '));
   const used = new Set([...q.replace(/--[^\n]*/g, '').matchAll(/\$(\d+)/g)].map(m => Number(m[1])));
-  check('uses all seven parameters', [1, 2, 3, 4, 5, 6, 7].every(i => used.has(i)), [...used].sort().join(','));
+  check('uses all eight parameters', [1, 2, 3, 4, 5, 6, 7, 8].every(i => used.has(i)), [...used].sort().join(','));
   check('only the rate-limited flag opens the pause',
-        /SELECT provider_rate_limited\(\$4, left\(\$2, 2000\)\) WHERE \$3::boolean;/.test(q));
+        /SELECT provider_rate_limited\(\$4, \$8\) WHERE \$3::boolean;/.test(q));
 }
 
 console.log('\n== the extractor call does not use n8n retries');

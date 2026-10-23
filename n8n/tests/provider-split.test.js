@@ -113,7 +113,12 @@ console.log('\n== the other half keeps its own key');
   const summarize = JSON.parse(fs.readFileSync(path.join(WF, 'wf-summarize.json'), 'utf8'));
   const sql = summarize.nodes.filter(n => n.type === 'n8n-nodes-base.postgres')
     .map(n => n.parameters.query).join('\n');
-  check('wf-summarize still keys on llm', /provider_cooling_down\('llm'\)/.test(sql));
+  // The summariser's rows come from llm_breaker(): 'llm' for one model, 'llm:<model>' per
+  // model once LLM_FALLBACK_MODELS is set (015). Never the classifier's row.
+  check('wf-summarize claims through llm_pick_model', (sql.match(/llm_pick_model\(\$1\) IS NOT NULL/g) || []).length === 2);
+  check('wf-summarize keys its breaker on llm_breaker', /provider_rate_limited\(llm_breaker\(/.test(sql)
+        && /provider_call_succeeded\(llm_breaker\(/.test(sql));
+  check('wf-summarize never touches llm-classifier', !sql.includes('llm-classifier'));
 }
 
 console.log(fails ? `\n${fails} FAILURES` : '\nall split checks passed');
