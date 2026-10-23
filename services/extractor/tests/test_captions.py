@@ -85,3 +85,29 @@ def test_forced_whisper_never_attempts_captions(monkeypatch) -> None:
     assert response.status_code == 200, response.text
     assert response.json()["source"] == "whisper"
     assert len(calls) == 1
+
+
+def test_live_broadcast_is_deferred_not_failed(monkeypatch) -> None:
+    """A stream still on air must answer 409 (hand back), never 413 (an attempt spent)."""
+    monkeypatch.setenv("EXTRACTOR_API_KEY", KEY)
+    monkeypatch.setenv("ALLOWED_DOWNLOAD_HOSTS", "youtube.com")
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_run(*args, timeout=900, watch=None, max_bytes=None):
+        calls.append(args)
+        # yt-dlp's own words when the match filter refuses a video; it exits 0.
+        return "[download] PLENARIA DEL SENADO does not pass filter (live_status!=?is_live), skipping ..\n", ""
+
+    monkeypatch.setattr(main, "_run", fake_run)
+    with TestClient(main.app) as client:
+        response = client.post(
+            "/transcript",
+            json={"url": "https://www.youtube.com/watch?v=abc"},
+            headers={"x-api-key": KEY},
+        )
+
+    assert response.status_code == 409, response.text
+    assert len(calls) == 1, "a live video must not reach the Whisper download"
+    args = calls[0]
+    assert "is_live" in args[args.index("--match-filter") + 1]
+    assert "is_upcoming" in args[args.index("--match-filter") + 1]

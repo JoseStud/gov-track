@@ -37,6 +37,8 @@ services:
       EXTRACTOR_API_KEY: ${EXTRACTOR_API_KEY:?set EXTRACTOR_API_KEY in .env (openssl rand -hex 32)}
       APP_USER_AGENT: ${APP_USER_AGENT:-CongresoWatch/0.1}
       ALLOWED_DOWNLOAD_HOSTS: ${ALLOWED_DOWNLOAD_HOSTS:-camara.gov.co,secretariasenado.gov.co,asambleadebolivar.gov.co,concejodistritaldecartagena.gov.co,youtube.com,www.youtube.com,youtu.be,googlevideo.com}
+      # Hosts also fetched over plain HTTP: the Senado serves no TLS (see .env.example).
+      HTTP_DOWNLOAD_HOSTS: ${HTTP_DOWNLOAD_HOSTS-secretariasenado.gov.co}
       MAX_DOWNLOAD_MB: ${MAX_DOWNLOAD_MB:-100}
       # A page whose text layer is shorter than this is OCR'd, alone; 0 turns OCR off.
       OCR_PAGE_TEXT_THRESHOLD: ${OCR_PAGE_TEXT_THRESHOLD:-400}

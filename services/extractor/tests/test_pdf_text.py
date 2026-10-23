@@ -262,3 +262,45 @@ def test_download_rechecks_redirect_targets(monkeypatch, tmp_path) -> None:
     with pytest.raises(main.HTTPException) as exc:
         asyncio.run(main._download(URL, tmp_path / "source.pdf"))
     assert exc.value.status_code == 400
+
+
+SENADO = "http://www.secretariasenado.gov.co/orden-del-dia-senado/18218-orden-del-di-a-09-de-septiembre-2026/file"
+
+
+def test_plain_http_is_refused_unless_the_host_is_named(monkeypatch) -> None:
+    monkeypatch.setenv("ALLOWED_DOWNLOAD_HOSTS", "camara.gov.co,secretariasenado.gov.co")
+    monkeypatch.delenv("HTTP_DOWNLOAD_HOSTS", raising=False)
+    with pytest.raises(main.HTTPException) as exc:
+        main._validate_url(SENADO)
+    assert exc.value.status_code == 400
+
+    monkeypatch.setenv("HTTP_DOWNLOAD_HOSTS", "secretariasenado.gov.co")
+    main._validate_url(SENADO)
+    main._validate_url(SENADO.replace("http://", "https://"))
+    # Naming one host does not open plain HTTP for the others.
+    with pytest.raises(main.HTTPException):
+        main._validate_url("http://www.camara.gov.co/a.pdf")
+    # Nor does it bypass the download allow-list.
+    monkeypatch.setenv("HTTP_DOWNLOAD_HOSTS", "secretariasenado.gov.co,evil.example")
+    with pytest.raises(main.HTTPException):
+        main._validate_url("http://evil.example/a.pdf")
+    with pytest.raises(main.HTTPException):
+        main._validate_url("ftp://www.secretariasenado.gov.co/a.pdf")
+
+
+def test_http_host_download_follows_an_upgrade_to_https(monkeypatch, tmp_path) -> None:
+    monkeypatch.setenv("ALLOWED_DOWNLOAD_HOSTS", "secretariasenado.gov.co")
+    monkeypatch.setenv("HTTP_DOWNLOAD_HOSTS", "secretariasenado.gov.co")
+    body = pdf(LONG_TEXT)
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        if request.url.scheme == "http":
+            return httpx.Response(301, headers={"location": str(request.url).replace("http://", "https://")})
+        return httpx.Response(200, content=body)
+
+    mock_network(monkeypatch, handler)
+    size, digest = asyncio.run(main._download(SENADO, tmp_path / "source.pdf"))
+    assert size == len(body) and digest == hashlib.sha256(body).hexdigest()
+    assert [u.split(":", 1)[0] for u in seen] == ["http", "https"]

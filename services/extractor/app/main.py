@@ -5,14 +5,16 @@ import hashlib
 import hmac
 import html
 import ipaddress
+import json
 import logging
 import os
 import re
 import signal
 import sys
 import tempfile
+import zipfile
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urljoin, urlparse
 
 import httpx
@@ -150,12 +152,28 @@ def _allowed_hosts() -> tuple[str, ...]:
     return tuple(host.strip().lower().rstrip(".") for host in raw.split(",") if host.strip())
 
 
+def _http_hosts() -> tuple[str, ...]:
+    raw = os.getenv("HTTP_DOWNLOAD_HOSTS", "")
+    return tuple(host.strip().lower().rstrip(".") for host in raw.split(",") if host.strip())
+
+
+def _host_matches(hostname: str, hosts: tuple[str, ...]) -> bool:
+    return any(hostname == item or hostname.endswith(f".{item}") for item in hosts)
+
+
 def _validate_url(url: str) -> None:
     parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname:
+    if not parsed.hostname or parsed.scheme not in {"https", "http"}:
         raise HTTPException(status_code=400, detail="Only HTTPS URLs are accepted")
 
     hostname = parsed.hostname.lower().rstrip(".")
+    # Plain HTTP only for hosts named in HTTP_DOWNLOAD_HOSTS: secretariasenado.gov.co
+    # refuses every connection on 443 (measured 2026-10-02, from two networks) and serves
+    # its agendas over port 80 only. An https URL on such a host is still fetched as https,
+    # and a redirect up to https is followed, so the exception lapses on its own once the
+    # site serves TLS again.
+    if parsed.scheme == "http" and not _host_matches(hostname, _http_hosts()):
+        raise HTTPException(status_code=400, detail="Only HTTPS URLs are accepted")
     try:
         ipaddress.ip_address(hostname)
     except ValueError:
@@ -164,7 +182,7 @@ def _validate_url(url: str) -> None:
         raise HTTPException(status_code=400, detail="IP address targets are not accepted")
 
     allowed = _allowed_hosts()
-    if not allowed or not any(hostname == item or hostname.endswith(f".{item}") for item in allowed):
+    if not allowed or not _host_matches(hostname, allowed):
         raise HTTPException(status_code=400, detail=f"Host is not allow-listed: {hostname}")
 
 
@@ -519,6 +537,99 @@ def _default_page_threshold() -> int:
     return 0 if os.getenv("OCR_TEXT_THRESHOLD") == "0" else _DEFAULT_PAGE_THRESHOLD
 
 
+async def _pdf_text_of(
+    source: Path, output: Path, threshold: int, force: bool, request: Request
+) -> tuple[str, int, bool]:
+    """Text, page count and whether OCR was used, for one PDF on disk."""
+    low: set[int] = set()
+    try:
+        page_texts, low = await asyncio.to_thread(_read_pdf, source, threshold)
+    except Exception:
+        # pypdf is stricter than the pdf.js parser n8n used before every document
+        # came through here. A PDF it cannot parse goes to OCR, which repairs many,
+        # instead of failing outright; if OCR cannot read it either, that is a 422.
+        page_texts = None
+
+    # Decided page by page, not on the document total: a 123-page acta whose last 60
+    # pages are scanned letters, each under a 305-character typed header, has 217k
+    # characters in all and used to skip OCR entirely. Those pages are forced, since
+    # --skip-text skips a page for its header.
+    whole = force or page_texts is None
+    used_ocr = False
+    read: list[str] | None = None
+    if whole or low:
+        async with _job_slot("ocr"):
+            try:
+                pages_arg = None if whole else sorted(low)
+                await _guarded(request, _ocr(source, output, force=force or not whole, pages=pages_arg))
+                read = await asyncio.to_thread(_extract_pages, output, None if whole else low)
+            except Exception:
+                # The text layer is already read; a page OCR could not process should
+                # not fail a document that has text of its own.
+                if whole or not _join_pages(page_texts):
+                    raise
+    if whole:
+        return _join_pages(read), len(read), True
+    merged, used_ocr = _merge_ocr(page_texts, read, low)
+    return _join_pages(merged), len(merged), used_ocr
+
+
+# The Cámara publishes each plenary's attendance and roll-call votes only as a ZIP of PDFs
+# ("Asistencias-y-votaciones-19-08-2026.zip": the attendance report and the manual votes
+# scanned, the electronic register with a text layer). Every member PDF goes through the
+# same page-by-page path as a lone PDF, and the texts are joined under their file names.
+_ZIP_MAX_MEMBERS = 20
+
+
+def _is_zip(path: Path) -> bool:
+    with path.open("rb") as handle:
+        return handle.read(4) == b"PK\x03\x04"
+
+
+def _member_name(info: zipfile.ZipInfo) -> str:
+    name = info.filename
+    if not info.flag_bits & 0x800:
+        # Without the UTF-8 flag Python decodes names as cp437; Windows tools wrote them
+        # in UTF-8 anyway, so "Electrónica" comes out as "Electr├│nica".
+        try:
+            name = name.encode("cp437").decode("utf-8")
+        except UnicodeError:
+            pass
+    return PurePosixPath(name).name
+
+
+def _unpack_pdfs(archive_path: Path, directory: Path) -> list[tuple[str, Path]]:
+    """Write the archive's PDFs to `directory` under fixed names; never trust its paths.
+
+    The expanded total is capped at MAX_DOWNLOAD_MB while writing, whatever the archive
+    declares, so a small ZIP cannot expand without bound.
+    """
+    max_bytes = int(os.getenv("MAX_DOWNLOAD_MB", "100")) * 1024 * 1024
+    written = 0
+    members: list[tuple[str, Path]] = []
+    try:
+        archive = zipfile.ZipFile(archive_path)
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=422, detail="Downloaded ZIP is damaged")
+    with archive:
+        for info in archive.infolist():
+            if info.is_dir() or not info.filename.lower().endswith(".pdf"):
+                continue
+            if info.flag_bits & 0x1:
+                raise HTTPException(status_code=422, detail="ZIP member is encrypted")
+            if len(members) >= _ZIP_MAX_MEMBERS:
+                raise HTTPException(status_code=413, detail=f"ZIP holds more than {_ZIP_MAX_MEMBERS} PDFs")
+            target = directory / f"member-{len(members)}.pdf"
+            with archive.open(info) as source, target.open("wb") as output:
+                while chunk := source.read(64 * 1024):
+                    written += len(chunk)
+                    if written > max_bytes:
+                        raise HTTPException(status_code=413, detail="ZIP expands past the size limit")
+                    output.write(chunk)
+            members.append((_member_name(info), target))
+    return members
+
+
 @app.post("/pdf-text", response_model=PdfResponse, dependencies=[Depends(_require_api_key)])
 async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
     url = str(payload.url)
@@ -528,46 +639,54 @@ async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
         threshold = _default_page_threshold()
 
     with tempfile.TemporaryDirectory(prefix="congreso-pdf-") as temp_dir:
-        source = Path(temp_dir) / "source.pdf"
-        output = Path(temp_dir) / "ocr.pdf"
+        directory = Path(temp_dir)
+        source = directory / "source.pdf"
         downloaded, digest = await _download(url, source)
-        # An error page served as 200 is the common case here. Refusing it now keeps it
-        # from taking an OCR slot only to fail there.
-        if not _looks_like_pdf(source):
-            raise HTTPException(status_code=422, detail="Downloaded file is not a PDF")
-
-        low: set[int] = set()
-        try:
-            page_texts, low = await asyncio.to_thread(_read_pdf, source, threshold)
-        except Exception:
-            # pypdf is stricter than the pdf.js parser n8n used before every document
-            # came through here. A PDF it cannot parse goes to OCR, which repairs many,
-            # instead of failing outright; if OCR cannot read it either, that is a 422.
-            page_texts = None
-
-        # Decided page by page, not on the document total: a 123-page acta whose last 60
-        # pages are scanned letters, each under a 305-character typed header, has 217k
-        # characters in all and used to skip OCR entirely. Those pages are forced, since
-        # --skip-text skips a page for its header.
-        whole = payload.force_ocr or page_texts is None
-        used_ocr = False
-        read: list[str] | None = None
-        if whole or low:
-            async with _job_slot("ocr"):
+        # Checked before the PDF test: a ZIP that stores a PDF uncompressed has "%PDF-"
+        # in its first kilobyte too.
+        if _is_zip(source):
+            members = await asyncio.to_thread(_unpack_pdfs, source, directory)
+            if not members:
+                raise HTTPException(status_code=422, detail="Downloaded ZIP holds no PDF")
+            sections: list[str] = []
+            failed: list[str] = []
+            pages = 0
+            used_ocr = False
+            for name, member in members:
+                if not _looks_like_pdf(member):
+                    failed.append(name)
+                    continue
                 try:
-                    pages_arg = None if whole else sorted(low)
-                    await _guarded(request, _ocr(source, output, force=payload.force_ocr or not whole, pages=pages_arg))
-                    read = await asyncio.to_thread(_extract_pages, output, None if whole else low)
-                except Exception:
-                    # The text layer is already read; a page OCR could not process should
-                    # not fail a document that has text of its own.
-                    if whole or not _join_pages(page_texts):
+                    member_text, member_pages, member_ocr = await _pdf_text_of(
+                        member, member.with_suffix(".ocr.pdf"), threshold, payload.force_ocr, request
+                    )
+                except HTTPException as exc:
+                    # Saturation and the like are about the extractor, not the member.
+                    if exc.status_code != 422:
                         raise
-        if whole:
-            text, pages, used_ocr = _join_pages(read), len(read), True
+                    failed.append(name)
+                    continue
+                except Exception:
+                    failed.append(name)
+                    continue
+                pages += member_pages
+                used_ocr = used_ocr or member_ocr
+                if member_text.strip():
+                    sections.append(f"### {name}\n\n{member_text}")
+                else:
+                    failed.append(name)
+            # A member that gave nothing is named, so the archive says what it could not read.
+            if sections and failed:
+                sections.append("### Sin texto\n\n" + "\n".join(failed))
+            text = "\n\n".join(sections)
         else:
-            merged, used_ocr = _merge_ocr(page_texts, read, low)
-            text, pages = _join_pages(merged), len(merged)
+            # An error page served as 200 is the common case here. Refusing it now keeps
+            # it from taking an OCR slot only to fail there.
+            if not _looks_like_pdf(source):
+                raise HTTPException(status_code=422, detail="Downloaded file is not a PDF")
+            text, pages, used_ocr = await _pdf_text_of(
+                source, directory / "ocr.pdf", threshold, payload.force_ocr, request
+            )
 
         if not text.strip():
             raise HTTPException(status_code=422, detail="PDF produced no text after extraction and OCR")
@@ -579,6 +698,15 @@ async def pdf_text(payload: PdfRequest, request: Request) -> PdfResponse:
             page_count=pages,
             bytes_downloaded=downloaded,
         )
+
+
+# A broadcast still on air has no captions and no duration: the caption step found
+# nothing, the Whisper filter refused it as "live or longer", and that 413 cost the video
+# one of its three attempts. A plenary runs three to six hours and is in the feed from the
+# moment it starts, so it could fail for good before it ended. Refused up front instead,
+# as 409, which wf-ingest-video hands back like saturation. `!=?` passes a video whose
+# live_status yt-dlp does not report.
+_NOT_LIVE_FILTER = "live_status!=?is_live & live_status!=?is_upcoming & live_status!=?post_live"
 
 
 @app.post("/transcript", response_model=TranscriptResponse, dependencies=[Depends(_require_api_key)])
@@ -599,7 +727,7 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
         )
 
         if not payload.force_whisper:
-            await _run(
+            stdout, stderr = await _run(
                 *common,
                 "--skip-download",
                 "--write-subs",
@@ -611,11 +739,19 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
                 # (`es-419`) as a last resort: a video captioned only regionally would
                 # otherwise fall through to Whisper, which costs far more than a second file.
                 f"{payload.language}-orig,{payload.language},{payload.language}-.*",
+                "--match-filter",
+                _NOT_LIVE_FILTER,
                 "--output",
                 output_template,
                 url,
                 timeout=180,
             )
+            if "does not pass filter" in stdout + stderr:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Video is live, scheduled or still processing; retry once it has finished",
+                    headers={"Retry-After": "3600"},
+                )
             caption_files = _caption_preference(list(directory.glob("*.vtt")), payload.language)
             for caption in caption_files:
                 text = parse_vtt(caption.read_text(encoding="utf-8", errors="replace"))
@@ -666,3 +802,110 @@ async def transcript(payload: TranscriptRequest, request: Request) -> Transcript
             raise HTTPException(status_code=422, detail="Whisper produced no transcript")
         return TranscriptResponse(text=text, source="whisper", language=payload.language)
 
+
+class ChannelVideosRequest(BaseModel):
+    channel_id: str = Field(pattern=r"^UC[0-9A-Za-z_-]{22}$")
+    limit: int = Field(default=100, ge=1, le=300)
+
+
+class ChannelVideo(BaseModel):
+    id: str
+    title: str
+    # Exact only for the entries the RSS feed still holds; None for the rest.
+    published_at: str | None = None
+    duration: float | None = None
+
+
+class ChannelVideosResponse(BaseModel):
+    channel_id: str
+    entries: list[ChannelVideo]
+    listing_ok: bool
+    rss_ok: bool
+    errors: dict[str, str]
+
+
+_RSS_ENTRY = re.compile(
+    r"<entry>.*?<yt:videoId>([^<]+)</yt:videoId>.*?<title>([^<]*)</title>.*?<published>([^<]+)</published>", re.S
+)
+
+
+async def _channel_rss(channel_id: str) -> list[ChannelVideo]:
+    url = f"https://www.youtube.com/feeds/videos.xml?channel_id={channel_id}"
+    _validate_url(url)
+    headers = {"User-Agent": os.getenv("APP_USER_AGENT", "CongresoWatch/0.1")}
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0), headers=headers) as client:
+        response = await client.get(url)
+    if response.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"RSS returned {response.status_code}")
+    return [
+        ChannelVideo(id=video_id.strip(), title=html.unescape(title).strip(), published_at=published.strip())
+        for video_id, title, published in _RSS_ENTRY.findall(response.text)
+    ]
+
+
+async def _channel_listing(channel_id: str, limit: int) -> list[ChannelVideo]:
+    # The uploads playlist (UC… -> UU…) holds sessions and clips together in one listing,
+    # and works for the Cámara's channel, whose RSS feed answers 404/500. `lang=es` is
+    # not optional: without it YouTube hands yt-dlp machine-translated English titles for
+    # some videos, and the session filter took those for English dubs.
+    url = f"https://www.youtube.com/playlist?list=UU{channel_id[2:]}"
+    _validate_url(url)
+    stdout, _ = await _run(
+        "yt-dlp",
+        "--flat-playlist",
+        "--no-warnings",
+        "--socket-timeout",
+        "30",
+        "--user-agent",
+        os.getenv("APP_USER_AGENT", "CongresoWatch/0.1"),
+        "--extractor-args",
+        "youtube:lang=es",
+        "--playlist-end",
+        str(limit),
+        "--print",
+        "%(.{id,title,duration})j",
+        url,
+        timeout=120,
+    )
+    entries = []
+    for line in stdout.splitlines():
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if item.get("id") and item.get("title"):
+            entries.append(ChannelVideo(id=item["id"], title=item["title"], duration=item.get("duration")))
+    return entries
+
+
+@app.post("/channel-videos", response_model=ChannelVideosResponse, dependencies=[Depends(_require_api_key)])
+async def channel_videos(payload: ChannelVideosRequest) -> ChannelVideosResponse:
+    """A channel's recent uploads: the yt-dlp listing for reach, RSS for exact times.
+
+    RSS alone holds the 15 newest entries, which on Canal Congreso is under a day
+    (measured 2026-10-02: 07:33 to 04:40), so any outage longer than that lost videos for
+    good. The listing reaches `limit` entries back but carries no timestamps. Either
+    source failing leaves the other; only both failing is an error.
+    """
+    errors: dict[str, str] = {}
+    listing: list[ChannelVideo] = []
+    rss: list[ChannelVideo] = []
+    listing_ok = rss_ok = True
+    try:
+        listing = await _channel_listing(payload.channel_id, payload.limit)
+    except HTTPException as exc:
+        listing_ok, errors["listing"] = False, str(exc.detail)[-1000:]
+    try:
+        rss = await _channel_rss(payload.channel_id)
+    except (HTTPException, httpx.HTTPError) as exc:
+        rss_ok, errors["rss"] = False, str(getattr(exc, "detail", exc))[-1000:]
+    if not listing_ok and not rss_ok:
+        raise HTTPException(status_code=502, detail=f"listing: {errors['listing']}; rss: {errors['rss']}")
+
+    published = {entry.id: entry.published_at for entry in rss}
+    entries = [entry.model_copy(update={"published_at": published.get(entry.id)}) for entry in listing]
+    seen = {entry.id for entry in entries}
+    entries.extend(entry for entry in rss if entry.id not in seen)
+    return ChannelVideosResponse(
+        channel_id=payload.channel_id, entries=entries, listing_ok=listing_ok, rss_ok=rss_ok, errors=errors
+    )
