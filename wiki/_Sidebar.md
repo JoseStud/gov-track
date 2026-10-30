@@ -17,5 +17,6 @@
 - [ADR-003: cursors and hashes](adr/ADR-003-incremental-ingest-and-deduplication.md)
 - [ADR-004: isolate Senado](adr/ADR-004-isolate-senado-adapter.md)
 - [ADR-005: defer Gaceta](adr/ADR-005-defer-gaceta-integration.md)
+- [ADR-006: resident site backend (proposed)](adr/ADR-006-resident-site-backend.md)
 
 - [Preproduction reset](Preproduction-Reset.md)

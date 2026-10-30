@@ -9,6 +9,7 @@ Architectural Decision Records capture choices that materially constrain impleme
 | [ADR-003](adr/ADR-003-incremental-ingest-and-deduplication.md) | Accepted | Combine source cursors, stable IDs, and SHA-256 deduplication |
 | [ADR-004](adr/ADR-004-isolate-senado-adapter.md) | Accepted | Isolate the brittle Senado HTML adapter from shared WordPress ingest |
 | [ADR-005](adr/ADR-005-defer-gaceta-integration.md) | Deferred | Defer stateful Gaceta JSF integration to a dedicated phase |
+| [ADR-006](adr/ADR-006-resident-site-backend.md) | Proposed | Serve the Cartagena resident site's data jobs, snapshots and reports from this deployment, isolated in its own schema and service |
 
 ## Adding a decision
 
