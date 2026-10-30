@@ -16,8 +16,8 @@ The resident site's plan is its OpenSpec change `share-gov-track-backend`.
 Run the resident site's backend here, isolated from the legislative pipeline:
 
 1. **Schema.** An ordered migration adds schema `resident` (source registry, runs, immutable snapshots, accepted-version manifest, reports, daily report counts) and two roles: `resident_ingest` (n8n; read/write `resident` only) and `resident_api` (read snapshots, manifest and the Concejo export views; insert and read reports). `congreso_web` gets no access to `resident`; resident roles get no write access elsewhere.
-2. **Workflows.** Resident sources run as n8n workflows named `res-*` with their own credential. They do not change any `wf-*` workflow or any other workflow on the instance.
-3. **Service.** A new Compose service, `resident-api` (FastAPI), bound to `127.0.0.1` behind the ingress, serves under the resident site's domain at `/api/`: the manifest, immutable snapshots, report submission and per-barrio summary, the curated POT export, and health. It is the only public write path, and it accepts writes to resident reports only. It does not call or expose the extractor.
+2. **Workflows.** Resident sources run as n8n workflows named `res-*` with their own credential, on the same n8n this archive uses: the shared instance on `anxrpi`, which also runs Home Assistant's El Recreo outage pipeline and Daily Hub webhooks. They do not change any `wf-*` workflow or any other workflow on the instance.
+3. **Service.** A new Compose service, `resident-api` (FastAPI), reachable only from the GoodOldMeServer Traefik over Tailscale, serves under the resident site's domain at `/api/` (the static site itself is hosted on OCI behind that Traefik): the manifest, immutable snapshots, report submission and per-barrio summary, the curated POT export, and health. It is the only public write path, and it accepts writes to resident reports only. It does not call or expose the extractor.
 4. **Concejo export.** Read-only views export only Concejo records the resident site's maintainers link to the POT explicitly (bill number, session ids): stage, date, official document and this archive's page. Model-written summaries are not exported as fact.
 5. **Web app unchanged.** This archive's Next.js app stays read-only on `congreso_web`.
 
@@ -34,7 +34,8 @@ Run the resident site's backend here, isolated from the legislative pipeline:
 - An outage of this host stops resident ingestion and reports (the resident site keeps serving its last static build).
 - The deployment gains a public write endpoint, with rate limiting, minimal fields and a keyed, rotating client hash, and must be monitored like the web app.
 - Backups now hold resident reports; their 30-day retention must survive restores.
-- The deployment needs a public HTTPS route for the resident domain's `/api/`, which it does not have yet.
+- The resident API's public route goes through GoodOldMeServer's Traefik over Tailscale, so this deployment's host must join the tailnet; where it runs is not decided yet.
+- The shared n8n on `anxrpi` runs 2.35.4, older than the 2.38.7 these workflows were verified on; test on it or upgrade without breaking Home Assistant's workflows.
 
 ## Alternatives considered
 
