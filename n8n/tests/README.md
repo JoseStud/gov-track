@@ -8,6 +8,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/summary-model-identity.test.js
     node n8n/tests/ingest-schedules.test.js
     node n8n/tests/video-ingest.test.js
+    node n8n/tests/document-ingest.test.js
     node n8n/tests/claim-guard.test.js
     node n8n/tests/summary-coverage.test.js
     node n8n/tests/extract-duplicate.test.js
@@ -15,6 +16,7 @@ Plain `node`, no dependencies, no n8n required. Run from anywhere:
     node n8n/tests/timezone.test.js
     node n8n/tests/extract-failure-routing.test.js
     node n8n/tests/lease-token.test.js
+    node n8n/tests/review-recovery.test.js
 
 All read the workflow JSON in `../workflows` directly, so they test what actually ships
 rather than a copy.
@@ -48,8 +50,9 @@ multiple of five, no two sharing a minute, and at least eight minutes between co
 starts — so the government servers and YouTube are never hit in one burst.
 
 **`video-ingest.test.js`** runs the discovery half of `wf-ingest-video` —
-`Configurar feeds` and `Interpretar entradas RSS` — against real titles copied from Canal
-Congreso's `/streams` tab and RSS feed and from the Cámara and Concejo channels. It covers
+`Configurar feeds` and `Interpretar entradas` — against real titles copied from Canal
+Congreso's `/streams` tab and RSS feed and from the Cámara and Concejo channels, fed in the
+shape the extractor's `/channel-videos` answers, with the parser's clock pinned. It covers
 CW-26: which body a title resolves to on the shared channel versus a chamber's own channel
 versus a local one, accented, unaccented, lower-case and pre-decomposed spellings, joint
 sessions, and a shared-channel title that names no body being left out rather than guessed.
@@ -63,12 +66,32 @@ variants: `SEÑAL`/`SENAL`/decomposed `Ñ`, accented and unaccented `SESIÓN`/`C
 English dubs, and programmes versus sessions that merely contain a programme word. When a
 channel's titles change shape, add the new ones to the fixture with the outcome they
 *should* get and let the test say whether the filter agrees.
-For CW-49 it checks `Registrar fallo`: an extractor 429 is saturation and hands the attempt
-back without opening the YouTube breaker, while yt-dlp's own throttling text, relayed as 422,
+From the 2026-10-02 audit it checks discovery through `/channel-videos`: an RSS time when
+there is one, otherwise the date the title names (the forms the channels use, including
+"01 OCTUBRE DE 2026", "OCT 01 2026" and "…Cartagena-Jun 1 de 2026") or NULL for first-seen,
+the `too_old` cutoff and `YOUTUBE_MAX_AGE_DAYS`, the listed ids kept for the gap check, a
+broken RSS feed recorded rather than fatal, and the request's limit. The fixture's 20
+`-english` titles are YouTube's machine translations of Spanish sessions, not dubs; they are
+kept as English-title cases.
+For CW-49 it checks `Registrar fallo`: an extractor 429 is saturation, and an extractor 409
+a broadcast still on air; both hand the attempt back without opening the YouTube breaker, while yt-dlp's own throttling text, relayed as 422,
 still opens it. It also checks that `Obtener transcripción` has no `retryOnFail`.
 Finally it covers CW-44 for this workflow: `¿Video reclamado?` passes a claimed row and
 stops the `{"success": true}` placeholder a zero-row claim emits, it is the only way into
 `Obtener transcripción`, and every node is reachable from the trigger.
+
+**`document-ingest.test.js`** comes from the 2026-10-02 audit that re-crawled every source
+and compared it with the archive. It runs `wf-ingest-wp`'s `Normalizar lote` on verbatim
+`title.rendered` values — numeric, hex and named entities decoded, unknown and out-of-range
+ones left alone, the Cámara's `EN-PROCESO.pdf` placeholders dropped — and binds the reconcile
+sweep's parameters: the 30-day default, `WP_RECONCILE_DAYS=0`, the request starting at
+`modified_after`. It runs `wf-ingest-senado`'s `Normalizar enlaces Senado` on the Senado's
+real first page: plain-HTTP links by default, the cursor's 30-day window on a first run, the
+id cursor after it. It also keeps, of every ZIP the Cámara uploaded in September, only the
+attendance and vote archives, and checks `wf-extract` files those as `votacion` without
+turning an agenda that announces a vote into one. On the video side, `CONGRESO PLENO`,
+`CONJUNTAS` and `BICAMERAL` titles are filed as joint sessions of both chambers. The sweep's SQL and migration `016` run against Postgres in
+`scripts/test-database.js`.
 
 **`claim-guard.test.js`** covers CW-44. A zero-row claim (`WITH ... UPDATE ... RETURNING`)
 comes out of the Postgres node as one `{"success": true}` item, not as no items, so each
@@ -150,3 +173,13 @@ its own Postgres container, replays all migrations twice, exercises the exported
 and web data layer, and runs the real summary workflow in an isolated n8n container
 with mocked providers. Node 22.18+ (TypeScript stripping), Docker, and installed web
 npm dependencies are required. No live archive/n8n databases or credentials are used.
+
+
+October review regressions (verified 2026-10-04): `review-recovery.test.js` covers the capped
+WordPress rejection window followed by a valid PDF, cursor edge cases, accepted-model
+parity, and archive attribution/session parsing through the exported workflow.
+`scripts/test-review-recovery.js` extends the disposable database runner with fallback
+summary restoration and association rebuilds, persisted cursor advancement, video
+metadata and timestamp precedence, stale transcript saves, and recovery preview/apply
+idempotency. Database execution remains pending Docker access; see the
+[verification record](../../wiki/Review-Recovery-2026-10.md).

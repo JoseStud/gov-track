@@ -7,9 +7,10 @@ Issues are grouped by severity and numbered `CW-nn` for reference. Each carries 
 evidence that produced it and a concrete fix.
 
 **Summary of counts:** 18 critical · 7 structural · 6 security · 20 minor (51 total).
-**Status, 2026-10-01:** 45 addressed · 3 partially addressed (CW-09, CW-27, CW-30) ·
-3 open (CW-08, CW-21, CW-23). The October 1 fixes are implemented and tested but not
-rolled out — see the last section.
+**Status, verified 2026-10-23:** 46 addressed · 2 partially addressed (CW-09, CW-30) ·
+3 open (CW-08, CW-21, CW-23). CW-27 now uses uploads-playlist discovery with RSS fallback
+and bounded gap detection. Implementation and live activation remain separate; see
+[the current delivery record](#october-23-integration-and-deployment-state).
 
 **Remediation, 2026-09-20.** The agentic-workload subset has been applied on branch
 `fix/agentic-workloads` — see [remediation-plan.md](remediation-plan.md) for the plan,
@@ -747,6 +748,14 @@ JSON string literal.
 ### CW-27 — Video ingest has no cursor, so outages lose videos permanently
 
 **Severity:** critical · **Area:** `n8n/workflows/wf-ingest-video.json`
+
+**Status, verified 2026-10-23: addressed in code.** `/channel-videos` combines a bounded
+uploads-playlist listing (100 entries by default, configurable up to 300) with RSS
+timestamps and fallback. Every ingest uses that wider listing; cursor metadata retains
+listed IDs and flags missing overlap with the previous run. The default age cutoff is
+30 days. Outages beyond the configured listing window still require operator attention;
+the implementation does not claim an exhaustive historical backfill. Parser, database,
+and extractor regressions cover listing failures, first-seen times, and gap reporting.
 
 The WordPress and Senado workflows both read and write `source_cursors`.
 `wf-ingest-video` touches it **not at all** — its only Postgres nodes are
@@ -2646,8 +2655,34 @@ were checked for UUID lookup/404 behavior, video details, session source summari
 video search. The explicit reset was tested in disposable Postgres and preserved the
 four bodies, roles, schema, migration history, and a separate n8n database.
 
-Live rollout has **not** occurred. The local n8n installation restart-loops on a root-owned,
+At the October 1 check, live rollout had **not** occurred. The local n8n installation restart-looped on a root-owned,
 empty configuration mount and its configured database has no workflow tables. Existing
-workflow IDs/credentials cannot be recovered there. Archive data, seeded bodies, roles,
-migration history, and the separate n8n database remain untouched. Restore the intended
-n8n installation, then follow [the reset runbook](wiki/Preproduction-Reset.md).
+workflow IDs/credentials could not be recovered there. Archive data, seeded bodies, roles,
+migration history, and the separate n8n database remained untouched. This is a historical
+record; the current deployment and incremental recovery procedure follow below.
+
+## October 23 integration and deployment state
+
+Verified 2026-10-23: the pending October 2 work is preserved on
+`codex/ingestion-reliability`, together with the four fixes prepared in the October 4
+review workspace. The release includes ZIP/PDF extraction, a host-specific HTTP exception,
+uploads-playlist discovery, live-broadcast deferral, WordPress reconciliation and title
+decoding, joint-session visibility, and paced model fallback. Migrations 015 and 016 retain
+their original contents; migration 017 adds shared video metadata/session refresh.
+
+The additional fixes align accepted summary models across extraction and claims, repair
+unlocked stranded summaries, advance WordPress cursors through excluded source items,
+refresh video discovery evidence and session links without reprocessing, and close
+upstream HTTP error responses without reading their bodies. Offline video recovery
+previews by default and is idempotent when applied.
+
+Read-only live checks found healthy application containers and a running desktop n8n.
+Each of the seven workflow names has two imported copies, all inactive. The archive has
+193 new documents, 25 new videos, 20 extracted videos, and zero summaries; the newest
+document/video creation times are still September 21 UTC. Migrations through 016 are
+recorded in the live database; 017 is pending. The earlier n8n restart-loop description
+therefore no longer describes the running service, while pipeline activation is still
+pending.
+
+Use [the incremental recovery runbook](wiki/Review-Recovery-2026-10.md) for validation,
+the current deployment record, and the remaining rollout steps.

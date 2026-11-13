@@ -1,5 +1,9 @@
 # Deployment and operations
 
+Operate the archive through ordered migrations and coordinated workflow imports. Current
+implementation, validation, and desktop rollout state are recorded in
+[the October review and recovery runbook](Review-Recovery-2026-10.md), verified 2026-10-23.
+
 ## Topology
 
 The repository's Compose project runs Postgres, the extractor, and the web application. n8n is deliberately external because the target environment already operates it.
@@ -28,7 +32,7 @@ If n8n runs in another Docker network, attach both deployments to a private shar
 |---|---|---|
 | Database | Postgres, web, n8n credentials | `POSTGRES_*`, `DATABASE_URL`, `WEB_DB_PASSWORD`. `POSTGRES_PASSWORD` and `WEB_DB_PASSWORD` are required, with no defaults. `POSTGRES_PASSWORD` only takes effect on a new volume; on an existing one, `ALTER ROLE` first |
 | Extractor | sidecar and n8n | `EXTRACTOR_URL`, `EXTRACTOR_API_KEY` |
-| Download policy | extractor | `ALLOWED_DOWNLOAD_HOSTS`, `MAX_DOWNLOAD_MB`, `APP_USER_AGENT` |
+| Download policy | extractor | `ALLOWED_DOWNLOAD_HOSTS`, `HTTP_DOWNLOAD_HOSTS`, `MAX_DOWNLOAD_MB`, `APP_USER_AGENT` |
 | Processing | extractor | `OCR_PAGE_TEXT_THRESHOLD`, `WHISPER_MODEL`, `WHISPER_TIMEOUT_SECONDS` |
 | Whisper bounds | extractor | `MAX_AUDIO_MB`, `MAX_WHISPER_AUDIO_SECONDS` |
 | Model provider | n8n | `ANTHROPIC_API_KEY`, model names |
@@ -41,7 +45,7 @@ Secrets belong in environment or a secret manager, never workflow JSON or Markdo
 1. Copy `.env.example` to `.env` and fill in the blank credentials (`POSTGRES_PASSWORD`, `WEB_DB_PASSWORD`, `EXTRACTOR_API_KEY`); see the README for the commands.
 2. Build and start the Compose services.
 3. Confirm all health checks.
-4. Apply `001_init.sql` if the database volume already existed.
+4. Run `make migrate` to apply every pending migration if the database volume already existed.
 5. Import all workflow JSON files into n8n.
 6. attach the Postgres credential and configure environment variables.
 7. Run each workflow manually in dependency order.
@@ -69,7 +73,7 @@ Recommended alerts:
 
 ## Migration strategy
 
-The initial migration is mounted into `/docker-entrypoint-initdb.d` and runs automatically only for a fresh Postgres volume. Existing installations must run migrations explicitly.
+All migration files are mounted into `/docker-entrypoint-initdb.d` and run automatically only for a fresh Postgres volume. Existing installations must run `make migrate` explicitly; it records applied versions in `schema_migrations`.
 
 Future migrations should be separate, ordered files. Apply them before deploying web or workflow changes that depend on the new schema. Prefer additive changes and backfills before making constraints mandatory.
 
@@ -89,6 +93,8 @@ The other workflows can stay active: the migration changes nothing they call, an
 Leases already held in the old form (a bare workflow name, no execution id) are released by each workflow's expired-lease sweep, which matches on the workflow name before the colon.
 
 ## Backup and recovery
+
+For the October 2026 metadata and summary repairs, follow [October review recovery](Review-Recovery-2026-10.md). This path preserves the archive and requires migration 017 before the corrected video export (verified against prepared code 2026-10-04; rollout pending).
 
 Back up Postgres rather than relying on source sites to remain available. At minimum preserve:
 
@@ -110,5 +116,6 @@ Deploy in dependency order:
 
 Backward-compatible contracts allow the stages to overlap. A breaking sidecar response or schema rename requires coordinated rollout and should receive an ADR.
 
-The October 1 archive reset must follow [Preproduction reset and activation](Preproduction-Reset.md).
-Do not truncate before the seven corrected workflows are installed, paused, and idle.
+The current incremental release follows [October review fixes and archive recovery](Review-Recovery-2026-10.md).
+The historical [preproduction reset](Preproduction-Reset.md) is a separate, destructive
+procedure that requires an explicit decision to discard the archive.

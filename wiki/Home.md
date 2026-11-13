@@ -4,6 +4,9 @@ This wiki describes the architecture implemented in this repository: how officia
 
 It is an engineering reference, not user-facing product documentation. Commands and credential setup remain in the root [`README.md`](../README.md) and [`n8n/README.md`](../n8n/README.md).
 
+Current delivery and desktop runtime state, verified 2026-10-23, are recorded in
+[October review fixes and archive recovery](Review-Recovery-2026-10.md).
+
 ## System map
 
 ```mermaid
@@ -18,6 +21,8 @@ flowchart LR
 ```
 
 ## Pages
+
+- [October review fixes and recovery](Review-Recovery-2026-10.md) — prepared fixes, verification limits, and offline recovery/rollout instructions (verified 2026-10-04).
 
 - [Architecture overview](Architecture-Overview.md) — boundaries, containers, data flow, and trust zones.
 - [Data model](Data-Model.md) — entities, relationships, state machines, indexes, and invariants.
