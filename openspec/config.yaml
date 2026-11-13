@@ -1,0 +1,68 @@
+schema: spec-driven
+
+context: |
+  Project: Congreso Watch (repository gov-track). An activity-first archive of what four
+  Colombian legislative bodies publish and do. It ingests official PDFs/ZIPs and YouTube
+  sessions, extracts or OCRs them, writes structured Spanish summaries, tracks bill stages,
+  and serves the result from Postgres through a read-only Next.js site (README.md).
+
+  Tracked bodies (exactly four, seeded by migration): Cámara de Representantes, Senado de la
+  República, Asamblea Departamental de Bolívar, Concejo Distrital de Cartagena.
+
+  Stack:
+  - Postgres 16 (`postgres:16-alpine`), system of record, Spanish full-text search. Ordered
+    migrations in `db/migrations/` (001-017), applied by `make migrate`
+    (`scripts/migrate.sh`), recorded in `schema_migrations`.
+  - n8n, external to the Compose project. Seven workflow exports in `n8n/workflows/`:
+    wf-ingest-wp, wf-ingest-senado, wf-ingest-video, wf-extract, wf-summarize, wf-bills,
+    wf-digest. Workflow regression tests in `n8n/tests/` (`make test-workflows`).
+  - Extractor sidecar: FastAPI, `services/extractor/` (PDF text/OCR, ZIP, YouTube captions,
+    Whisper fallback). Authenticated with `x-api-key`; downloads are host allow-listed.
+  - Web: Next.js in `web/`, connects as the SELECT-only `congreso_web` role, no API layer.
+  - Model provider: Anthropic Messages API by default, or an OpenAI-compatible endpoint via
+    `LLM_BASE_URL` (with a separate optional classifier endpoint).
+  - `docker-compose.yml` runs Postgres, the extractor and the web app. `make test` runs the
+    extractor test image, workflow tests, `tsc`, the production build and the disposable
+    Postgres/n8n database regressions; it needs Docker.
+
+  Where it runs:
+  - The live deployment (Compose project and archive) is on the owner's desktop "anxiarch"
+    (`/home/anxiarch/gov-track`, open-issues.md CW-51). Rollout tasks need that host.
+  - This checkout is on the Raspberry Pi "anxrpi", which has no access to the desktop's
+    Docker, Postgres or n8n. The shared n8n (Home Assistant's, also used by the Daily Hub)
+    runs on "anxrpi".
+  - open-issues.md ("October 23 integration and deployment state") records a running
+    desktop n8n holding two inactive copies of each workflow. Which n8n instance the
+    legislative workflows will run on is an open question in
+    `openspec/changes/activate-ingestion-release`.
+
+  Source documents for status and history: `open-issues.md` (architecture review, findings
+  CW-01..CW-51, status verified 2026-10-23), `remediation-plan.md`, `wiki/` (architecture
+  wiki, ADRs in `wiki/adr/`), `wiki/Review-Recovery-2026-10.md` (current release runbook).
+
+  Resident backend (not specified here): gov-track's deployment is planned to host the
+  backend of the Cartagena resident site. That work is specified once, in
+  `/home/anxrpi/projects/cartagena-local/openspec/changes/share-gov-track-backend`, with
+  ADR-006 (proposed) on this repository's branch `docs/adr-006-resident-backend`. Do not
+  create a second change for it here; link to that one.
+
+rules:
+  proposal:
+    - Cite the source document and section (open-issues.md finding, wiki page, remediation-plan.md) for every claim about current state; do not invent numbers or statuses.
+    - Record implementation and live activation separately. A change that is implemented and tested is not deployed until the rollout tasks are done on the desktop host and recorded in open-issues.md.
+    - Put anything the record leaves ambiguous or possibly stale under "Open questions" instead of guessing.
+    - Never change the summary model string (`ANTHROPIC_MODEL`, `LLM_MODEL`, inline fallbacks) casually. It is part of the `summaries` uniqueness key, so changing it re-summarizes the whole archive at full cost; it is the owner's budget decision (open-issues.md CW-21).
+    - State which workflows a migration or contract change affects; a migration that changes a function running workflows call breaks them until the new exports are imported (wiki/Deployment-and-Operations.md).
+  specs:
+    - Requirements describe observable behavior of the pipeline, extractor, database, web app or operating procedure, and each scenario must be checkable by a test or a recorded command.
+    - Keep the wiki's principles: the source stays authoritative, Postgres is the system of record, deterministic work before model work, brittle integrations isolated, heavy binaries outside n8n (wiki/Home.md).
+  design:
+    - Add or supersede an ADR in `wiki/adr/` when a decision materially constrains implementation or operations; never rewrite an accepted ADR (wiki/Architectural-Decisions.md).
+  tasks:
+    - Every task says how to verify it, and marks work that needs the desktop host "(desktop host)" or the owner "(owner)".
+    - Migrations are new, ordered files and must stay idempotent; verify by applying twice (`make migrate` replays every migration once on a database that predates `schema_migrations`).
+    - Deploy in dependency order - migrations, extractor, workflows, web - and deactivate affected workflows before migrating a function they call.
+    - n8n workflow changes keep node IDs, connections and credential references; imports replace the deployed workflow under its existing ID and keep its attached Postgres credential. Do not create duplicate workflows. No secrets in workflow JSON or Markdown.
+    - Workflow logic changes come with a test in `n8n/tests/`; SQL changes with a database regression run by `scripts/test-database.js`; extractor changes with a test that ships in the `test` image stage.
+    - Do not run `scripts/reset-preproduction.sql` or any destructive archive procedure unless the owner explicitly decides to discard the archive (wiki/Deployment-and-Operations.md).
+    - Statements in the wiki describe the current repository; mark anything else as a recommendation or deferred work, and update the affected wiki page with the change.
