@@ -363,10 +363,9 @@ console.log('\nWiring');
   }
 
   const save = node('Guardar videos y cursor').parameters;
-  check('save writes metadata', /INSERT INTO videos \(body_id, platform, external_id, title, source_url, published_at, metadata\)/.test(save.query));
-  check('save re-files a video whose body changed, and only then',
-        /DO UPDATE SET body_id = EXCLUDED\.body_id/.test(save.query) &&
-        /WHERE videos\.body_id IS DISTINCT FROM EXCLUDED\.body_id/.test(save.query));
+  check('save uses the shared discovery writer', /refresh_video_discovery\(v\)/.test(save.query));
+  check('refiled counts actual body changes', /WHERE body_changed/.test(save.query));
+  check('metadata-only changes have a separate count', /metadata_updated AND NOT body_changed/.test(save.query));
   check('save upserts source_cursors on its primary key', /INSERT INTO source_cursors[\s\S]*ON CONFLICT \(body_id, source\) DO UPDATE/.test(save.query));
   check('zero result keeps last_success_at and sets last_error',
         /last_success_at = CASE WHEN \$4::boolean THEN sc\.last_success_at ELSE now\(\) END/.test(save.query) &&

@@ -219,7 +219,7 @@ async def _download(url: str, destination: Path) -> tuple[int, str]:
                     # Distinguish permanent from transient. Unhandled, httpx's
                     # HTTPStatusError escaped as a 500, so a document that will never
                     # exist looked like a server fault and was retried like one.
-                    await response.aread()
+                    # Exiting the stream context closes it without consuming the body.
                     status = 422 if response.status_code < 500 else 502
                     raise HTTPException(
                         status_code=status,

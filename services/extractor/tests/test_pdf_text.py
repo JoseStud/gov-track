@@ -304,3 +304,29 @@ def test_http_host_download_follows_an_upgrade_to_https(monkeypatch, tmp_path) -
     size, digest = asyncio.run(main._download(SENADO, tmp_path / "source.pdf"))
     assert size == len(body) and digest == hashlib.sha256(body).hexdigest()
     assert [u.split(":", 1)[0] for u in seen] == ["http", "https"]
+
+
+@pytest.mark.parametrize(("upstream", "expected"), [(404, 422), (500, 502)])
+def test_download_error_closes_without_consuming_body(monkeypatch, tmp_path, upstream, expected) -> None:
+    monkeypatch.setenv("ALLOWED_DOWNLOAD_HOSTS", "camara.gov.co")
+    monkeypatch.setenv("MAX_DOWNLOAD_MB", "1")
+
+    class UnreadableError(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            raise AssertionError("Error response body must never be consumed")
+            yield b""  # Keep this an async iterator, even though reading is forbidden.
+
+        async def aclose(self):
+            self.closed = True
+
+    stream = UnreadableError()
+    mock_network(monkeypatch, lambda request: httpx.Response(upstream, stream=stream))
+    destination = tmp_path / "source.pdf"
+    with pytest.raises(main.HTTPException) as exc:
+        asyncio.run(main._download(URL, destination))
+    assert exc.value.status_code == expected
+    assert f"Source returned {upstream}" in exc.value.detail
+    assert stream.closed
+    assert not destination.exists()

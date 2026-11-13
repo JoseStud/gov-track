@@ -11,7 +11,7 @@ const container = `cw-regression-${process.pid}`;
 const docker = args => execFileSync('docker',args,{encoding:'utf8',maxBuffer:10*1024*1024});
 const load = f=>JSON.parse(fs.readFileSync(path.join(root,`n8n/workflows/${f}.json`),'utf8'));
 const node = (f,n)=>load(f).nodes.find(x=>x.name===n).parameters;
-const literal = x => x == null ? 'NULL' : typeof x==='boolean' ? String(x) : typeof x==='number' ? String(x) : escapeLiteral(String(x));
+const literal = x => x == null ? 'NULL' : typeof x==='boolean' ? String(x) : typeof x==='number' ? String(x) : escapeLiteral(x instanceof Date ? x.toISOString() : String(x));
 const sql = (query,values)=>query.replace(/\$(\d+)\b/g,(_,i)=>literal(values[Number(i)-1]));
 // exec is the n8n execution id: leases are '<workflow>:<execution id>' (CW-47).
 const params = (p,json,refs={},env={},prev='Extraer texto en sidecar',exec='regression')=>new Function('$json','$','$env','$prevNode','$execution',`return (${p.options.queryReplacement.slice(3,-2)})`)(json,n=>({item:{json:refs[n]||json}}),env,{name:prev},{id:exec});
@@ -35,6 +35,7 @@ let client, server, tmp, webProcess;
  console.log('migration application and replay passed');
  const body=(await run("SELECT id FROM bodies WHERE slug='camara'")).rows[0].id;
  const senado=(await run("SELECT id FROM bodies WHERE slug='senado'")).rows[0].id;
+ await require('./test-review-recovery')({run,workflow,node,body,senado});
  const insert=async(source='a',b=body)=> (await run("INSERT INTO documents(body_id,source,source_id,source_url,file_url,title,modified_at,metadata) VALUES($1,'test',$2,'https://source','https://file','Agenda','2026-09-01','{\"internal\":true}') RETURNING *",[b,source])).rows[0];
  let doc=await insert();
  const extract=async(d,hash='bytes')=>workflow('wf-extract','Guardar extracción',{id:d.id,source_revision:d.source_revision,sha256:hash,text:'Proyecto de Ley 1 de 2026 primer debate',doc_type:'agenda'}, {},env);
@@ -264,7 +265,7 @@ let client, server, tmp, webProcess;
    {id:'cv-undated',title:'Sesión Plenaria del Concejo Distrital de Cartagena - Instalación',published_at:null},
    {id:'cv-programme',title:'Podcast desde el Concejo Distrital de Cartagena',published_at:null},
   ];
-  assert.deepEqual(await save(entries),{inserted:2,refiled:0,zero_results:false});
+  assert.deepEqual(await save(entries),{inserted:2,refiled:0,metadata_updated:0,session_relinked:0,zero_results:false});
   const undated=(await run("SELECT published_at > now()-interval '1 minute' AS fresh, metadata->>'published_at_source' AS how FROM videos WHERE external_id='cv-undated'")).rows[0];
   assert.deepEqual(undated,{fresh:true,how:'discovered'});
   let r=await lastRun();
@@ -273,10 +274,10 @@ let client, server, tmp, webProcess;
   const cursor=(await run('SELECT metadata FROM source_cursors WHERE source=$1',[source])).rows[0].metadata;
   assert.deepEqual(cursor.last_run.listed_ids,['cv-rss','cv-undated','cv-programme']);
   // The next hour lists the same items: nothing new, and the programme is not logged again.
-  assert.deepEqual(await save(entries),{inserted:0,refiled:0,zero_results:false});
+  assert.deepEqual(await save(entries),{inserted:0,refiled:0,metadata_updated:0,session_relinked:0,zero_results:false});
   r=await lastRun();assert.equal(r.status,'success');assert.deepEqual(r.metadata.rejected_items,[]);
   // Everything the listing holds is new: whatever came in between was never seen.
-  assert.deepEqual(await save([{id:'cv-later',title:'Sesión Plenaria del Concejo Distrital de Cartagena - Clausura',published_at:null}]),{inserted:1,refiled:0,zero_results:false});
+  assert.deepEqual(await save([{id:'cv-later',title:'Sesión Plenaria del Concejo Distrital de Cartagena - Clausura',published_at:null}]),{inserted:1,refiled:0,metadata_updated:0,session_relinked:0,zero_results:false});
   r=await lastRun();assert.equal(r.status,'gap');
   const gap=(await run('SELECT last_error,metadata FROM source_cursors WHERE source=$1',[source])).rows[0];
   assert.match(gap.last_error,/Posible hueco/);assert.equal(gap.metadata.last_gap.previous_listed,3);
@@ -383,7 +384,11 @@ let client, server, tmp, webProcess;
   const subjects=[];for(const k of ['claim-1','claim-2']){const d=await insert(k);await run("UPDATE documents SET status='extracted',raw_text='texto',sha256=$2,published_at=now() WHERE id=$1",[d.id,`sha-${k}`]);subjects.push(d.id);}
   const claimNode=node('wf-summarize','Reclamar documento extraído');
   const fallbacks={...env,LLM_FALLBACK_MODELS:'second, third',LLM_CLAIM_LIMIT:'1'};
-  const claim=async(e,exec)=>{await run('BEGIN');try{return (await run(claimNode.query,params(claimNode,{},{},e,undefined,exec))).rows.filter(r=>subjects.includes(r.subject_id));}finally{await run('ROLLBACK');}};
+  const claim=async(e,exec)=>{await run('BEGIN');try{
+   const result=await run(claimNode.query,params(claimNode,{},{},e,undefined,exec));
+   // The summary repair precedes the claim, so pg returns one result per statement.
+   return (Array.isArray(result)?result.at(-1):result).rows.filter(r=>subjects.includes(r.subject_id));
+  }finally{await run('ROLLBACK');}};
   assert.deepEqual((await claim(fallbacks,'a')).map(r=>r.model),['test-model'],'LLM_CLAIM_LIMIT=1 takes one subject, with the first model');
   await run("INSERT INTO provider_state(provider,consecutive_failures,cooldown_until) VALUES('llm:test-model',1,now()+interval '1 hour')");
   assert.deepEqual((await claim(fallbacks,'a')).map(r=>r.model),['second'],'primary paused: the claim falls back');
