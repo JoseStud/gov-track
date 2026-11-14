@@ -55,7 +55,7 @@ rules:
     - State which workflows a migration or contract change affects; a migration that changes a function running workflows call breaks them until the new exports are imported (wiki/Deployment-and-Operations.md).
   specs:
     - Requirements describe observable behavior of the pipeline, extractor, database, web app or operating procedure, and each scenario must be checkable by a test or a recorded command.
-    - Keep the wiki's principles: the source stays authoritative, Postgres is the system of record, deterministic work before model work, brittle integrations isolated, heavy binaries outside n8n (wiki/Home.md).
+    - "Keep the wiki's principles: the source stays authoritative, Postgres is the system of record, deterministic work before model work, brittle integrations isolated, heavy binaries outside n8n (wiki/Home.md)."
   design:
     - Add or supersede an ADR in `wiki/adr/` when a decision materially constrains implementation or operations; never rewrite an accepted ADR (wiki/Architectural-Decisions.md).
   tasks:
@@ -66,3 +66,7 @@ rules:
     - Workflow logic changes come with a test in `n8n/tests/`; SQL changes with a database regression run by `scripts/test-database.js`; extractor changes with a test that ships in the `test` image stage.
     - Do not run `scripts/reset-preproduction.sql` or any destructive archive procedure unless the owner explicitly decides to discard the archive (wiki/Deployment-and-Operations.md).
     - Statements in the wiki describe the current repository; mark anything else as a recommendation or deferred work, and update the affected wiki page with the change.
+
+references:
+  - id: josestud-projects
+    remote: https://github.com/JoseStud/josestud-projects.git
