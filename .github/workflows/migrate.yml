@@ -1,0 +1,85 @@
+name: migrate
+
+# Applies db/migrations to the hosted system of record (congreso-db on GoodOldMe),
+# which is reachable only on the tailnet. The `rehearse` job replays every migration
+# against a throwaway Postgres 18 first, so a broken migration never reaches the real one.
+#
+# Secrets used by `apply` (it is skipped until they exist):
+#   TS_OAUTH_CLIENT_ID / TS_OAUTH_SECRET  Tailscale OAuth client allowed to mint tag:ci
+#   DATABASE_URL     postgresql://congreso:<pass>@congreso-db:5432/congreso_watch?sslmode=disable
+#   WEB_DB_PASSWORD  password 012 gives the read-only congreso_web role
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [probe-free-pipeline]
+    paths:
+      - db/migrations/**
+      - scripts/migrate.sh
+      - .github/workflows/migrate.yml
+
+concurrency:
+  group: migrate
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18.6-alpine
+        env:
+          POSTGRES_USER: congreso
+          POSTGRES_PASSWORD: rehearsal
+          POSTGRES_DB: congreso_watch
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U congreso -d congreso_watch"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://congreso:rehearsal@localhost:5432/congreso_watch?sslmode=disable
+      POSTGRES_USER: congreso
+      WEB_DB_PASSWORD: rehearsal-web-password
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply every migration
+        run: scripts/migrate.sh
+      - name: Re-apply (all migrations must be idempotent)
+        run: |
+          psql "$DATABASE_URL" -c "TRUNCATE schema_migrations"
+          scripts/migrate.sh
+      - name: Read-only role can read but not write
+        run: |
+          web="postgresql://congreso_web:${WEB_DB_PASSWORD}@localhost:5432/congreso_watch?sslmode=disable"
+          psql "$web" -v ON_ERROR_STOP=1 -c "SELECT count(*) FROM videos"
+          if psql "$web" -v ON_ERROR_STOP=1 -c "DELETE FROM videos" 2>/dev/null; then
+            echo "congreso_web could write" >&2; exit 1
+          fi
+
+  apply:
+    needs: rehearse
+    runs-on: ubuntu-24.04
+    env:
+      HAS_SECRETS: ${{ secrets.DATABASE_URL != '' && secrets.TS_OAUTH_CLIENT_ID != '' }}
+    steps:
+      - name: Skip until secrets exist
+        if: env.HAS_SECRETS != 'true'
+        run: echo "::notice::DATABASE_URL / TS_OAUTH_* not set; skipping apply"
+      - uses: actions/checkout@v4
+        if: env.HAS_SECRETS == 'true'
+      - uses: tailscale/github-action@v3
+        if: env.HAS_SECRETS == 'true'
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+      - name: Apply pending migrations
+        if: env.HAS_SECRETS == 'true'
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          POSTGRES_USER: congreso
+          WEB_DB_PASSWORD: ${{ secrets.WEB_DB_PASSWORD }}
+        run: scripts/migrate.sh

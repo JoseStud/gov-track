@@ -16,6 +16,11 @@
 # stay idempotent too: a fresh volume is still built by initdb, which records nothing,
 # so the first `make migrate` against it replays everything.
 #
+# Remote mode: when DATABASE_URL is set, psql connects to that URL directly (needs a
+# local psql client) instead of `docker compose exec`. Used by the hosted pipeline to
+# migrate the congreso-db Postgres on GoodOldMe over Tailscale. POSTGRES_USER must then
+# name the URL's login role, because 012 sets default privileges for it.
+#
 # Settings come from the shell environment, then .env, then the Compose defaults:
 #   POSTGRES_USER (congreso), POSTGRES_DB (congreso_watch),
 #   WEB_DB_PASSWORD (required: 012 re-syncs the congreso_web role to it), DOCKER_COMPOSE (docker compose)
@@ -56,9 +61,16 @@ case "$WEB_PASSWORD" in
 esac
 read -r -a COMPOSE <<< "${DOCKER_COMPOSE:-docker compose}"
 
+DB_URL="${DATABASE_URL:-}"
+
 psql_exec() {
-  "${COMPOSE[@]}" exec -T -e PGOPTIONS='-c client_min_messages=warning' postgres \
-    psql -v ON_ERROR_STOP=1 --no-psqlrc -q -U "$PG_USER" -d "$PG_DB" "$@"
+  if [ -n "$DB_URL" ]; then
+    PGOPTIONS='-c client_min_messages=warning' \
+      psql -v ON_ERROR_STOP=1 --no-psqlrc -q -d "$DB_URL" "$@"
+  else
+    "${COMPOSE[@]}" exec -T -e PGOPTIONS='-c client_min_messages=warning' postgres \
+      psql -v ON_ERROR_STOP=1 --no-psqlrc -q -U "$PG_USER" -d "$PG_DB" "$@"
+  fi
 }
 
 psql_exec -c "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -92,10 +104,17 @@ for file in "${files[@]}"; do
       psql_exec -f - < "$file"
       ;;
     *.sh)
-      "${COMPOSE[@]}" exec -T \
-        -e POSTGRES_USER="$PG_USER" -e POSTGRES_DB="$PG_DB" \
-        -e WEB_DB_PASSWORD="$WEB_PASSWORD" \
-        postgres sh -s < "$file"
+      if [ -n "$DB_URL" ]; then
+        # The .sh files call `psql --username U --dbname D`; a URI in --dbname wins over
+        # --username, so pointing POSTGRES_DB at the URL reuses them unchanged.
+        POSTGRES_USER="$PG_USER" POSTGRES_DB="$DB_URL" WEB_DB_PASSWORD="$WEB_PASSWORD" \
+          sh -s < "$file"
+      else
+        "${COMPOSE[@]}" exec -T \
+          -e POSTGRES_USER="$PG_USER" -e POSTGRES_DB="$PG_DB" \
+          -e WEB_DB_PASSWORD="$WEB_PASSWORD" \
+          postgres sh -s < "$file"
+      fi
       ;;
   esac
   psql_exec -c "INSERT INTO schema_migrations (version) VALUES ('$version') ON CONFLICT DO NOTHING" < /dev/null
