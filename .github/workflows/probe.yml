@@ -1,6 +1,9 @@
 name: probe-free-pipeline
 on:
   workflow_dispatch:
+  push:
+    branches: [probe-free-pipeline]
+    paths: ['.github/workflows/probe.yml', 'scripts/probe_free_pipeline.py']
 permissions:
   contents: read
 jobs:
