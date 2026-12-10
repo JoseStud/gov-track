@@ -2,6 +2,8 @@ Scope: activating the release already committed on `codex/ingestion-reliability`
 
 ## 1. Before
 
+Access check, 2026-11-19: `anxiarch` did not resolve from the Pi and SSH to the desktop's documented LAN address timed out. Task 1.1 requires a reachable desktop or a local session on it. The last recorded live evidence remains dated 2026-10-23.
+
 - [ ] 1.1 Re-check the live state read-only: containers, migrations recorded, workflow copies and their active flags, document, video and summary counts. Record it with the date. (desktop host) (open-issues.md, October 23 state)
 - [ ] 1.2 Decide which n8n instance runs the legislative workflows and whether the branch is merged first. (owner) (proposal, open questions 1 and 3)
 - [ ] 1.3 Run `make test` with Docker and the pinned extractor image; this also settles the full extractor suite and the production build, both recorded as unverified. Verify: exit status 0, output kept. (desktop host) (Review-Recovery, Rollout step 1; Verification and limits)

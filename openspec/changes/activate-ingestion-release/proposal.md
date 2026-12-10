@@ -1,6 +1,6 @@
 ## Why
 
-The ingestion-reliability release is implemented and committed on `codex/ingestion-reliability`, but it is not running. Read-only checks on 2026-10-23 found migration 017 pending, two inactive copies of each of the seven workflows, and zero summaries; the newest document and video were created on 21 September (open-issues.md, "October 23 integration and deployment state"). Until the release is activated the archive does not advance, and the resident backend planned in cartagena-local's `share-gov-track-backend` has no healthy deployment to build on.
+The ingestion-reliability release is committed on `codex/ingestion-reliability`. The last recorded read-only check on `anxiarch`, on 2026-10-23, found migration 017 pending, two inactive copies of each of the seven workflows, zero summaries, and the newest document and video dated 21 September (`open-issues.md`, "October 23 integration and deployment state"). Task 1.1 starts with fresh evidence from the desktop. Cartagena Local's planned `share-gov-track-backend` depends on a healthy legislative deployment.
 
 ## What Changes
 
