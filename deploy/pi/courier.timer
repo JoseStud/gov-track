@@ -1,0 +1,8 @@
+[Unit]
+Description=Run the caption courier every 2 hours
+[Timer]
+OnCalendar=0/2:17
+RandomizedDelaySec=10min
+Persistent=true
+[Install]
+WantedBy=timers.target

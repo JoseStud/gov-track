@@ -1,0 +1,8 @@
+[Unit]
+Description=gov-track caption courier (YouTube captions -> hosted DB)
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/gov-track/courier.env
+Nice=10
+MemoryMax=300M
+ExecStart=%h/.local/share/gov-track/venv/bin/python %h/projects/gov-track/scripts/pi_video_courier.py --limit 5
